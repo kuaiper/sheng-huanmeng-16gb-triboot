@@ -12,6 +12,7 @@ import gzip
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -316,7 +317,8 @@ def repack_payload(
     decoded = work / "decoded-fat.img"
     packed = work / "repacked-payload.unxfat1"
     packed.write_bytes(result)
-    ramdisk.decode(packed, decoded, compressor.parent)
+    os.environ["PATH"] = str(compressor.parent) + os.pathsep + os.environ.get("PATH", "")
+    ramdisk.decode(packed, decoded)
     if decoded.read_bytes() != patched_fat:
         raise ValueError("repacked payload did not decode to the patched FAT")
     decoded.unlink()
@@ -446,7 +448,8 @@ def main() -> int:
         decoded = work / "final-fat.img"
         unpacked = work / "final-payload.unxfat1"
         unpacked.write_bytes(packed2)
-        ramdisk.decode(unpacked, decoded, args.compressor.parent)
+        os.environ["PATH"] = str(args.compressor.parent) + os.pathsep + os.environ.get("PATH", "")
+        ramdisk.decode(unpacked, decoded)
         final_fat = decoded.read_bytes()
         final_file = Fat32(final_fat).find(["EFI", "UniXNU", "unixnu.toml"])
         final_toml = Fat32(final_fat).read(final_file[4], final_file[5])
