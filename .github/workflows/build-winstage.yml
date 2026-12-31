@@ -1,0 +1,586 @@
+name: Build triple-boot Windows stage and sparse macOS root
+
+on:
+  workflow_dispatch:
+    inputs:
+      macos_run_id:
+        description: "Successful Huanmeng macOS workflow run ID containing the private draft release"
+        required: true
+        type: string
+      uefi_run_id:
+        description: "Successful 16GB dual-boot UEFI workflow run ID"
+        required: false
+        default: "52929704568"
+        type: string
+      win_password:
+        description: "Windows local administrator password (empty enables auto-logon)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-winstage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      GH_TOKEN: ${{ github.token }}
+      MACOS_RUN_ID: ${{ inputs.macos_run_id }}
+      UEFI_RUN_ID: ${{ inputs.uefi_run_id }}
+      WIN_PASS: ${{ inputs.win_password }}
+    steps:
+      - name: Check out build driver
+        uses: actions/checkout@v4
+
+      - name: Free runner disk space
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf \
+            /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache \
+            /usr/local/share/boost /usr/local/lib/node_modules /usr/share/swift \
+            /usr/local/.ghcup /usr/local/share/powershell /opt/google /opt/microsoft \
+            /usr/share/az_* /usr/local/share/chromium /usr/lib/jvm 2>/dev/null || true
+          sudo apt-get clean
+          df -h /
+
+      - name: Install Windows image, FAT, compression and ARM64 PE build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            wimtools mtools dosfstools p7zip-full curl unzip xz-utils \
+            python3-hivex zstd clang-18 lld-18 llvm-18
+          wimlib-imagex --version | head -1
+          clang-18 --version | head -1
+
+      - name: Download and verify official Windows 11 ARM64 ISO
+        shell: bash
+        run: |
+          set -euo pipefail
+          ISO=Win11_ARM64_en-US.iso
+          curl -fL --retry 8 --retry-all-errors --retry-delay 4 -o "$ISO" \
+            'https://software-static.download.prss.microsoft.com/dbazure/888969d5-f34g-4e03-ac9d-1f9786c66749/26200.6584.250915-1905.25h2_ge_release_svc_refresh_CLIENT_CONSUMER_A64FRE_en-us.iso'
+          echo '32cde0071ed8086b29bb6c8c3bf17ba9e3cdf43200537434a811a9b6cc2711a1  Win11_ARM64_en-US.iso' | sha256sum -c -
+          ls -lh "$ISO"
+
+      - name: Download and verify SharkyWoA v2.1.4.2 release
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIP=SharkyWoA-sheng-installer-v2.1.4.2.zip
+          curl -fL --retry 8 --retry-all-errors --retry-delay 4 -o "$ZIP" \
+            https://github.com/SharkyWoA/SharkyWoA-sheng/releases/download/v2.1.4.2/SharkyWoA-sheng-installer-v2.1.4.2.zip
+          echo '38ac10d8ecc8b87f78e8298367fce573cf32be9ab40f5f46943315795d88a95c  SharkyWoA-sheng-installer-v2.1.4.2.zip' | sha256sum -c -
+          unzip -q "$ZIP"
+          test -f SharkyWoA-sheng/installer/generate_payload.py
+
+      - name: Download verified 16GB dual-boot UEFI artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: uefi-sheng-artifacts
+          path: uefi-artifacts
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.uefi_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Verify UEFI inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo 'a80c5cf87eb25390b1bd6812e4887de92575e2eb46ca4fef8abc4486095edf49  uefi-artifacts/out_uefi/UEFI-sheng-16gb.img' | sha256sum -c -
+          echo 'a20595746cc3bbc7d38d0c0c0a1a4b20e4eace5fb864f2ce3d677d721b249c1b  uefi-artifacts/out_uefi/SILICIUM_UEFI_16GB.fd' | sha256sum -c -
+          echo 'bdce7741283ea1cd50be2fd7390ef49fcac28014d26d3af1e34fae50146e04bd  uefi-artifacts/out_uefi/BootShim.Dualboot.bin' | sha256sum -c -
+
+      - name: Download Huanmeng shared ESP from private draft release
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p macos-release wpe-build
+          TAG="huanmeng-16gb-triboot-${MACOS_RUN_ID}"
+          gh release download "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --dir macos-release \
+            --pattern "winesp-base.img.zst" \
+            --pattern "SHA256SUMS"
+          (
+            cd macos-release
+            sha256sum -c SHA256SUMS --ignore-missing
+          )
+          zstd -d --sparse -T0 macos-release/winesp-base.img.zst -o wpe-build/winesp-base.img
+          rm -f macos-release/winesp-base.img.zst macos-release/SHA256SUMS
+          df -h /
+
+      - name: Extract UniXNU shared-ESP overlay
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p SharkyWoA-sheng/esp-overlay
+          export MTOOLS_SKIP_CHECK=1
+          mcopy -i wpe-build/winesp-base.img -s -m ::/EFI SharkyWoA-sheng/esp-overlay/
+          mcopy -i wpe-build/winesp-base.img -m ::/sharky-boot.cfg SharkyWoA-sheng/esp-overlay/
+          test -s SharkyWoA-sheng/esp-overlay/EFI/UniXNU/unixnu.toml
+          test -s SharkyWoA-sheng/esp-overlay/EFI/UniXNU/Payloads/kernel.macho
+          test -s SharkyWoA-sheng/esp-overlay/sharky-boot.cfg
+          cat SharkyWoA-sheng/esp-overlay/sharky-boot.cfg
+          rm -f wpe-build/winesp-base.img
+
+      - name: Fetch pinned ARM64 GptFix source
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p sharky-src/tools sharky-src/drivers/GptGuard/src
+          curl -fsSL --retry 5 \
+            https://raw.githubusercontent.com/SharkyWoA/SharkyWoA-sheng/da57b6cfb35bf2ea3a34a54215fd07a160764b2d/tools/WinShengGptFix.c \
+            -o sharky-src/tools/WinShengGptFix.c
+          curl -fsSL --retry 5 \
+            https://raw.githubusercontent.com/SharkyWoA/GptGuard/826e51d6ebfdb747465c1f171fa9f2c7b67a101e/src/WinShengGptCore.h \
+            -o sharky-src/drivers/GptGuard/src/WinShengGptCore.h
+          test "$(git hash-object sharky-src/tools/WinShengGptFix.c)" = \
+            "9a2977cabbcf3fbb21da3362362d70dd17e06bb3"
+          test "$(git hash-object sharky-src/drivers/GptGuard/src/WinShengGptCore.h)" = \
+            "9f2773fdf8706e4da625494c07b703076d573f8f"
+
+      - name: Patch and compile ARM64 WinShengGptFix for 285 GiB temporary stage
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path("sharky-src/tools/WinShengGptFix.c")
+          text = path.read_text(encoding="utf-8")
+          old = (
+              '    if (wstr_eq_ascii_ci(role, "dual-stage")) {\n'
+              '        int name_ok = gpt_entry_name_eq_ascii_ci(matched_ent, "winstage");\n'
+              '        return (name_ok && bytes >= (128ULL * 1024ULL * 1024ULL) && '
+              'bytes <= (16ULL * 1024ULL * 1024ULL * 1024ULL)) ? 1 : 0;\n'
+              '    }'
+          )
+          new = old.replace(
+              "bytes <= (16ULL * 1024ULL * 1024ULL * 1024ULL)",
+              "bytes <= (512ULL * 1024ULL * 1024ULL * 1024ULL)",
+          )
+          if text.count(old) != 1:
+              raise SystemExit(f"dual-stage verifier anchor count={text.count(old)}, expected 1")
+          path.write_text(text.replace(old, new, 1), encoding="utf-8")
+          PY
+          clang-18 --target=aarch64-pc-windows-msvc \
+            -ffreestanding -fno-builtin -fno-stack-protector -mno-stack-arg-probe \
+            -O2 -Werror \
+            -c sharky-src/tools/WinShengGptFix.c \
+            -o wpe-build/WinShengGptFix.o
+          cat > wpe-build/kernel32.def <<'EOF'
+          LIBRARY kernel32.dll
+          EXPORTS
+          CreateFileW
+          ReadFile
+          WriteFile
+          DeviceIoControl
+          SetFilePointerEx
+          FlushFileBuffers
+          CloseHandle
+          GetStdHandle
+          GetLastError
+          GetCommandLineW
+          ExitProcess
+          GetFileSizeEx
+          VirtualAlloc
+          VirtualFree
+          GetModuleHandleW
+          GetProcAddress
+          Sleep
+          LoadLibraryW
+          GetSystemPowerStatus
+          GetProcessHeap
+          HeapAlloc
+          HeapFree
+          CreateEventW
+          GetOverlappedResult
+          EOF
+          cat > wpe-build/advapi32.def <<'EOF'
+          LIBRARY advapi32.dll
+          EXPORTS
+          RegOpenKeyExW
+          RegCreateKeyExW
+          RegQueryValueExW
+          RegSetValueExW
+          RegCloseKey
+          EOF
+          llvm-dlltool-18 -m arm64 -d wpe-build/kernel32.def -l wpe-build/kernel32.lib
+          llvm-dlltool-18 -m arm64 -d wpe-build/advapi32.def -l wpe-build/advapi32.lib
+          lld-link-18 /nodefaultlib /dynamicbase /nxcompat /timestamp:0 \
+            /subsystem:console,6.00 /osversion:6.0 /entry:mainCRTStartup \
+            /out:SharkyWoA-sheng/dist/tools/WinShengGptFix.exe \
+            wpe-build/WinShengGptFix.o wpe-build/kernel32.lib wpe-build/advapi32.lib
+          python3 - <<'PY'
+          import struct
+          from pathlib import Path
+
+          data = Path("SharkyWoA-sheng/dist/tools/WinShengGptFix.exe").read_bytes()
+          if data[:2] != b"MZ":
+              raise SystemExit("WinShengGptFix.exe is not a PE")
+          opt = struct.unpack_from("<I", data, 0x3C)[0] + 24
+          machine = struct.unpack_from("<H", data, opt - 20)[0]
+          os_ver = struct.unpack_from("<HH", data, opt + 40)
+          sub_ver = struct.unpack_from("<HH", data, opt + 48)
+          if machine != 0xAA64 or os_ver != (6, 0) or sub_ver != (6, 0):
+              raise SystemExit(
+                  f"Invalid PE: machine={machine:#x} os={os_ver} subsystem={sub_ver}"
+              )
+          for token in (
+              b"--verify-part", b"--verify-vol", b"--verify-single-boot",
+              b"SINGLE_BOOT_OK=", b"VERIFY_VOL_OK=", b"--find-vol",
+              b"--fix-disk", b"--install-filter",
+          ):
+              if token not in data:
+                  raise SystemExit(f"Missing GptFix token {token!r}")
+          print(
+              f"[OK] Patched WinShengGptFix.exe: machine=ARM64 "
+              f"os={os_ver[0]}.{os_ver[1]} subsystem={sub_ver[0]}.{sub_ver[1]} "
+              f"bytes={len(data)}"
+          )
+          PY
+
+      - name: Install Huanmeng UEFI and patch Sharky payload generator
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp uefi-artifacts/out_uefi/UEFI-sheng-16gb.img SharkyWoA-sheng/dist/
+          cp uefi-artifacts/out_uefi/SILICIUM_UEFI_16GB.fd SharkyWoA-sheng/dist/
+          cp uefi-artifacts/out_uefi/BootShim.Dualboot.bin SharkyWoA-sheng/dist/
+          python3 - <<'PY'
+          import hashlib
+          from pathlib import Path
+
+          path = Path("SharkyWoA-sheng/installer/generate_payload.py")
+          text = path.read_text(encoding="utf-8")
+          baseline = "52308e81c60d581e4b72fbbec659365b718d7eca1c28e7d960a023cfd145d648"
+          digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+          if digest != baseline:
+              raise SystemExit(f"Unexpected upstream generate_payload.py hash: {digest}")
+
+          mount_old = (
+              '        else:\n'
+              '            subprocess.check_call(["mount", "-o", "loop,ro", str(iso_path), str(mount_dir)])\n'
+              '            mounted = True\n'
+          )
+          mount_new = (
+              '        else:\n'
+              '            try:\n'
+              '                subprocess.check_call(["mount", "-o", "loop,ro", str(iso_path), str(mount_dir)])\n'
+              '                mounted = True\n'
+              '            except subprocess.CalledProcessError:\n'
+              '                print("[INFO] loop mount unavailable; extracting ISO with 7z", flush=True)\n'
+              '                subprocess.check_call(["7z", "x", "-bd", "-y", f"-o{mount_dir}", str(iso_path)], stdout=subprocess.DEVNULL)\n'
+          )
+          if text.count(mount_old) != 1:
+              raise SystemExit(f"ISO mount anchor count={text.count(mount_old)}, expected 1")
+          text = text.replace(mount_old, mount_new, 1)
+
+          bcd_old = (
+              'bcdedit /store !ESP!\\\\EFI\\\\Microsoft\\\\Boot\\\\BCD /set {{bootmgr}} timeout 3 >> "%LOG%" 2>&1\n'
+              'if not "!ERRORLEVEL!"=="0" goto :esp_fail\n'
+              'robocopy "!ESP!\\\\EFI" "!WIN_DRV!\\\\WinSheng\\\\esp_backup\\\\EFI" /e /r:1 /w:1 >> "%LOG%" 2>&1\n'
+          )
+          overlay = (
+              '# Merge the Huanmeng UniXNU ESP overlay without disturbing Windows boot files.\n'
+              'if exist "%SRC%\\\\WinSheng\\\\esp-overlay\\\\EFI\\\\UniXNU" (\n'
+              '    robocopy "%SRC%\\\\WinSheng\\\\esp-overlay\\\\EFI\\\\UniXNU" "!ESP!\\\\EFI\\\\UniXNU" /e /r:1 /w:1 >> "%LOG%" 2>&1\n'
+              '    set "RC=!ERRORLEVEL!"\n'
+              '    if !RC! GEQ 8 goto :esp_fail\n'
+              '    if !RC! LSS 0 goto :esp_fail\n'
+              ')\n'
+              'if exist "%SRC%\\\\WinSheng\\\\esp-overlay\\\\sharky-boot.cfg" (\n'
+              '    copy /Y "%SRC%\\\\WinSheng\\\\esp-overlay\\\\sharky-boot.cfg" "!ESP!\\\\sharky-boot.cfg" >> "%LOG%" 2>&1\n'
+              '    if not "!ERRORLEVEL!"=="0" goto :esp_fail\n'
+              ')\n'
+          )
+          if text.count(bcd_old) != 1:
+              raise SystemExit(f"BCD overlay anchor count={text.count(bcd_old)}, expected 1")
+          text = text.replace(bcd_old, bcd_old.replace(
+              'robocopy "!ESP!\\\\EFI"',
+              overlay + 'robocopy "!ESP!\\\\EFI"',
+              1,
+          ), 1)
+
+          bundle_old = (
+              '    src_gptfix = repo_root / "dist" / "tools" / "WinShengGptFix.exe"\n'
+          )
+          bundle_new = (
+              '    # Optional Huanmeng shared-ESP overlay. Present only in the triple-boot build.\n'
+              '    esp_overlay = repo_root / "esp-overlay"\n'
+              '    if esp_overlay.is_dir():\n'
+              '        shutil.copytree(esp_overlay, ws_dir / "esp-overlay", dirs_exist_ok=True, ignore=_ignore_macos_junk)\n'
+              '        print(f"[OK] Bundled Huanmeng ESP overlay from {esp_overlay}")\n'
+              + bundle_old
+          )
+          if text.count(bundle_old) != 1:
+              raise SystemExit(f"overlay bundling anchor count={text.count(bundle_old)}, expected 1")
+          text = text.replace(bundle_old, bundle_new, 1)
+
+          compile(text, str(path), "exec")
+          path.write_text(text, encoding="utf-8")
+          print(f"[OK] Patched {path} sha256={hashlib.sha256(text.encode()).hexdigest()}")
+          PY
+          python3 -m py_compile SharkyWoA-sheng/installer/generate_payload.py
+
+      - name: Build 4K-sector FAT32 winstage image with Windows 11 and UniXNU overlay
+        shell: bash
+        run: |
+          set -euo pipefail
+          export MTOOLS_SKIP_CHECK=1
+          export WINSHENG_CLEAN_PAYLOAD_BEFORE_SPARSE=1
+          python3 SharkyWoA-sheng/installer/generate_payload.py \
+            --action install --mode dual --win-gb 285 \
+            --esp-part 30 --stage-part 32 --win-part 31 \
+            --username sheng --password "$WIN_PASS" --index 0 --non-interactive \
+            --flash-uefi dualboot \
+            --uefi-img "$GITHUB_WORKSPACE/SharkyWoA-sheng/dist/UEFI-sheng-16gb.img" \
+            --dualboot-shim "$GITHUB_WORKSPACE/SharkyWoA-sheng/dist/BootShim.Dualboot.bin" \
+            --uefi-fd "$GITHUB_WORKSPACE/SharkyWoA-sheng/dist/SILICIUM_UEFI_16GB.fd" \
+            --iso "$GITHUB_WORKSPACE/Win11_ARM64_en-US.iso" \
+            --out "$GITHUB_WORKSPACE/wpe-build/payload" \
+            --build-stage-img "$GITHUB_WORKSPACE/wpe-build/winstage.img" \
+            --stage-mb 0
+          test -s wpe-build/winstage.img
+          rm -f Win11_ARM64_en-US.iso
+          df -h /
+
+      - name: Audit winstage image, embedded payload and EFI overlay
+        shell: bash
+        run: |
+          set -euo pipefail
+          export MTOOLS_SKIP_CHECK=1
+          python3 - <<'PY'
+          import struct
+          from pathlib import Path
+
+          path = Path("wpe-build/winstage.img")
+          data = path.read_bytes()[:512]
+          if data[510:512] != b"\x55\xaa":
+              raise SystemExit("Invalid FAT32 boot signature")
+          bps = struct.unpack_from("<H", data, 11)[0]
+          spc = data[13]
+          nfats = data[16]
+          rsvd = struct.unpack_from("<H", data, 14)[0]
+          total = struct.unpack_from("<I", data, 32)[0]
+          fatsz = struct.unpack_from("<I", data, 36)[0]
+          clusters = (total - rsvd - nfats * fatsz) // spc
+          if bps != 4096 or clusters < 65525 or clusters >= 0x0FFFFFF5:
+              raise SystemExit(f"Bad 4K FAT32 geometry: bps={bps} spc={spc} clusters={clusters}")
+          size = path.stat().st_size
+          if size > 16 * 1024**3:
+              raise SystemExit(f"Unexpectedly large winstage.img: {size}")
+          print(f"[OK] winstage FAT32: size={size} bytes bps={bps} spc={spc} clusters={clusters}")
+          PY
+          mkdir -p wpe-build/audit
+          mdir -i wpe-build/winstage.img ::/WinSheng/esp-overlay/EFI/UniXNU | tee wpe-build/audit/overlay.txt
+          mdir -i wpe-build/winstage.img ::/sources | tee wpe-build/audit/sources.txt
+          mcopy -i wpe-build/winstage.img ::/WinShengPeInstall.cmd wpe-build/audit/WinShengPeInstall.cmd
+          python3 - <<'PY'
+          from pathlib import Path
+
+          cmd = Path("wpe-build/audit/WinShengPeInstall.cmd").read_text(encoding="utf-8", errors="replace")
+          checks = {
+              "target layout": "Target ESP=Part 30  Stage=Part 32  Windows=Part 31",
+              "overlay robocopy": r'robocopy "%SRC%\\WinSheng\\esp-overlay\\EFI\\UniXNU" "!ESP!\\EFI\\UniXNU"',
+              "sharky config copy": r'copy /Y "%SRC%\\WinSheng\\esp-overlay\\sharky-boot.cfg" "!ESP!\\sharky-boot.cfg"',
+              "in-place dualboot flash": "WinShengUefiFlash.exe",
+              "dualboot shim": "BootShim.Dualboot.bin",
+              "16GB UEFI FD": "UEFI-update.fd",
+          }
+          for label, needle in checks.items():
+              if needle not in cmd:
+                  raise SystemExit(f"Missing {label}: {needle!r}")
+          if "esp-overlay" not in cmd or "EFI\\UniXNU" not in cmd:
+              raise SystemExit("UniXNU ESP overlay commands absent from WinPE installer")
+          print("[OK] WinPE installer contains the triple-boot overlay and in-place dualboot commands")
+          PY
+          sha256sum wpe-build/winstage.img | tee wpe-build/winstage.sha256
+
+      - name: Compress, split and checksum winstage release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p wpe-release
+          zstd -T0 -3 --sparse wpe-build/winstage.img -o wpe-build/winstage.img.zst
+          rm -f wpe-build/winstage.img
+          split -b 1024m wpe-build/winstage.img.zst wpe-release/winstage.img.zst.part-
+          rm -f wpe-build/winstage.img.zst
+          cp SharkyWoA-sheng/dist/tools/WinShengGptFix.exe wpe-release/
+          cp wpe-build/audit/WinShengPeInstall.cmd wpe-release/
+          cat > wpe-release/BUILD-INFO.txt <<EOF
+          Build repository: ${{ github.repository }}
+          Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          Source macOS workflow run: ${MACOS_RUN_ID}
+          Source UEFI workflow run: ${UEFI_RUN_ID}
+          Windows ISO: Win11_ARM64_en-US.iso (26200.6584)
+          SharkyWoA release: v2.1.4.2
+          UEFI: runtime 8bc447 + freshly built 16GB dual-boot FD/shim
+          GPT target: part30 winesp 1 GiB, part31 win11 285 GiB, part32 temporary winstage 285 GiB
+          Patched check: WinShengGptFix dual-stage upper bound 512 GiB (triple-boot temporary partition)
+          Windows username: sheng
+          Windows password: ${WIN_PASS:+set}${WIN_PASS:-empty (auto-logon)}
+          FAT: 4096-byte sectors, FAT32, label WINSTAGE
+          EOF
+          chmod 644 wpe-release/*
+          (
+            cd wpe-release
+            sha256sum ./* > SHA256SUMS
+          )
+          ls -lh wpe-release
+          cat wpe-release/SHA256SUMS
+
+      - name: Publish private draft winstage release
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="winstage-triple-${GITHUB_RUN_ID}"
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --draft \
+            --title "Triple-boot Win11 WinPE stage ${GITHUB_RUN_ID}" \
+            --notes "Private draft WinPE staging image for the owner's Xiaomi Pad 6S Pro triple-boot layout. Verify SHA256SUMS before flashing." \
+            wpe-release/*
+          URL="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url --jq .url)"
+          echo "### Draft release: $URL" >> "$GITHUB_STEP_SUMMARY"
+
+  convert-macos-root:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      GH_TOKEN: ${{ github.token }}
+      MACOS_RUN_ID: ${{ inputs.macos_run_id }}
+    steps:
+      - name: Free runner disk space
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf \
+            /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache \
+            /usr/local/share/boost /usr/local/lib/node_modules /usr/share/swift \
+            /usr/local/.ghcup /usr/local/share/powershell /opt/google /opt/microsoft \
+            /usr/share/az_* /usr/local/share/chromium /usr/lib/jvm 2>/dev/null || true
+          sudo apt-get clean
+          df -h /
+
+      - name: Install sparse image and compression tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends zstd android-sdk-libsparse-utils
+          command -v img2simg
+          df -h /
+
+      - name: Download Huanmeng root image parts from private draft release
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p macos-root converted
+          TAG="huanmeng-16gb-triboot-${MACOS_RUN_ID}"
+          gh release download "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --dir macos-root \
+            --pattern "huanmeng-macos-root.img.zst.part-*" \
+            --pattern "SHA256SUMS"
+          (
+            cd macos-root
+            sha256sum -c SHA256SUMS --ignore-missing
+          )
+          du -sh macos-root
+          df -h /
+
+      - name: Reconstruct raw root image and convert to Android sparse image
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat macos-root/huanmeng-macos-root.img.zst.part-* | \
+            zstd -d --sparse -T0 -o converted/huanmeng-macos-root.raw
+          rm -rf macos-root
+          ls -lh converted/huanmeng-macos-root.raw
+          du -h converted/huanmeng-macos-root.raw
+          img2simg converted/huanmeng-macos-root.raw converted/huanmeng-macos-root.sparse.img
+          rm -f converted/huanmeng-macos-root.raw
+          python3 - <<'PY'
+          import struct
+          from pathlib import Path
+
+          path = Path("converted/huanmeng-macos-root.sparse.img")
+          with path.open("rb") as f:
+              header = f.read(28)
+              magic, major, minor, file_hdr_sz, chunk_hdr_sz, blk_sz, total_blks, total_chunks, checksum = \
+                  struct.unpack("<IHHHHIIII", header)
+              if magic != 0xED26FF3A or major != 1 or blk_sz != 4096:
+                  raise SystemExit(f"Invalid Android sparse header: {header.hex()}")
+              f.seek(0)
+              f.read(file_hdr_sz)
+              total_out = 0
+              for index in range(total_chunks):
+                  chunk = f.read(chunk_hdr_sz)
+                  if len(chunk) != chunk_hdr_sz:
+                      raise SystemExit(f"Short sparse chunk header at {index}")
+                  ctype, reserved, chunk_blocks, total_sz = struct.unpack("<HHII", chunk)
+                  data_sz = total_sz - chunk_hdr_sz
+                  if data_sz < 0:
+                      raise SystemExit(f"Bad sparse chunk size at {index}")
+                  f.seek(data_sz, 1)
+                  total_out += chunk_blocks
+              if total_out != total_blks:
+                  raise SystemExit(f"Sparse chunk block sum {total_out} != header {total_blks}")
+              expanded = total_blks * blk_sz
+              if expanded > 306017447936:
+                  raise SystemExit(f"Root image expands beyond macos partition: {expanded}")
+              print(
+                  f"[OK] Android sparse root: file={path.stat().st_size} bytes "
+                  f"blocks={total_blks} expanded={expanded} bytes chunks={total_chunks}"
+              )
+          PY
+          df -h /
+
+      - name: Compress, split and checksum sparse macOS root
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p root-release
+          zstd -T0 -3 --sparse converted/huanmeng-macos-root.sparse.img \
+            -o converted/huanmeng-macos-root.sparse.img.zst
+          rm -f converted/huanmeng-macos-root.sparse.img
+          split -b 1024m converted/huanmeng-macos-root.sparse.img.zst \
+            root-release/huanmeng-macos-root.sparse.img.zst.part-
+          rm -f converted/huanmeng-macos-root.sparse.img.zst
+          cat > root-release/BUILD-INFO.txt <<EOF
+          Build repository: ${{ github.repository }}
+          Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          Source macOS workflow run: ${MACOS_RUN_ID}
+          Format: Android sparse image, 4096-byte blocks
+          Target partition: macos / part32, 306017447936 bytes
+          Flash: concatenate zstd parts, decompress with zstd -d, then fastboot flash macos
+          EOF
+          chmod 644 root-release/*
+          (
+            cd root-release
+            sha256sum ./* > SHA256SUMS
+          )
+          ls -lh root-release
+          cat root-release/SHA256SUMS
+
+      - name: Publish private draft sparse-root release
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="huanmeng-macos-root-sparse-${GITHUB_RUN_ID}"
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --draft \
+            --title "Huanmeng macOS sparse root ${GITHUB_RUN_ID}" \
+            --notes "Private draft Android-sparse macOS root image for fastboot flashing. Verify SHA256SUMS." \
+            root-release/*
+          URL="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url --jq .url)"
+          echo "### Draft sparse root release: $URL" >> "$GITHUB_STEP_SUMMARY"
