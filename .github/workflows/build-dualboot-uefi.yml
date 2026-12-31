@@ -1,0 +1,558 @@
+name: Build Huanmeng dual-boot UEFI 16GB
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-uefi:
+    runs-on: ubuntu-24.04
+    steps:
+      # Workflow copied from zus12873/SharkyWoA-UEFI-sheng@8bc44772861b96ad8ace6db15231bd101fd9b05b
+      # and adapted only to check out that exact pinned upstream commit.
+      - uses: actions/checkout@v4
+        with:
+          repository: zus12873/SharkyWoA-UEFI-sheng
+          ref: 8bc44772861b96ad8ace6db15231bd101fd9b05b
+          path: winuefi
+          submodules: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            acpica-tools build-essential uuid-dev python3-pip python3-venv \
+            clang lld llvm nasm gcc-aarch64-linux-gnu git mkbootimg \
+            mono-devel dosfstools mtools
+
+      - name: Verify Sheng ACPI SSDT & Host Unit Tests (ASan+UBSan)
+        run: |
+          iasl -p winuefi/AcpiTables/SSDT_Sheng winuefi/AcpiTables/SSDT_Sheng.asl
+          ls -lh winuefi/AcpiTables/*.aml
+          clang -fsanitize=address,undefined -O1 -g -Wall -Wextra -Werror \
+            -Iwinuefi/Include winuefi/tests/test_sharky_menu_host.c -o /tmp/test_sharky_menu_host
+          /tmp/test_sharky_menu_host
+          python3 winuefi/tests/test_memory_map_host.py
+          python3 winuefi/tests/test_wn8030_uefi_host.py
+          make -C winuefi/BootShim FD_BASE=0xA7100000 FD_SIZE=0x00300000
+          ls -lh winuefi/BootShim/BootShim.Dualboot.bin
+
+      - name: Clone Project-Silicium / uefi-sheng base (shallow)
+        run: |
+          git clone --depth 1 --branch sheng --recurse-submodules --shallow-submodules \
+            https://github.com/UniXNU/uefi-sheng.git uefi-src
+
+      - name: Patch uefi-sheng for pure Windows 11 ARM64 + Sheng ACPI tables
+        run: |
+          python3 - << 'PY'
+          from pathlib import Path
+          import re
+          import shutil
+
+          pkg = Path("uefi-src/Platforms/Xiaomi/shengPkg")
+          acpi_dst = pkg / "AcpiTables"
+          acpi_dst.mkdir(parents=True, exist_ok=True)
+          for f in Path("winuefi/AcpiTables").glob("*.aml"):
+              shutil.copy2(f, acpi_dst / f.name)
+          shutil.copy2("winuefi/AcpiTables/AcpiTables.inf", acpi_dst / "AcpiTables.inf")
+
+          # 1. Remove UniXNU PackagesPath entry from DeviceBuild.py
+          db = pkg / "DeviceBuild.py"
+          lines = [l for l in db.read_text().splitlines() if "UNIXNU_ROOT" not in l]
+          db.write_text("\n".join(lines) + "\n")
+
+          # 2. Strip UniXNU UI app/ramdisk & ShengBootMemoryDxe, KEEP DarwinBootPkg/Driver/DarwinBoot.inf
+          #    for direct macOS 27.3 handoff from our unified boot menu, and fix Binaries/sheng refs when SHENG_VENDOR_HW=0
+          shutil.copytree("winuefi/ThirdParty/DarwinBootPkg", Path("uefi-src/Platforms/Xiaomi/DarwinBootPkg"), dirs_exist_ok=True)
+          shutil.copytree("winuefi/ThirdParty/UniXNUPkg", Path("uefi-src/Platforms/Xiaomi/UniXNUPkg"), dirs_exist_ok=True)
+          for rel in ["sheng.dsc", "sheng.fdf", "Include/DXE.inc", "Include/APRIORI.inc", "Include/RAW.inc"]:
+              p = pkg / rel
+              if p.is_file():
+                  out = []
+                  for l in p.read_text().splitlines():
+                      if "UniXNUPkg" in l or "ShengBootMemoryDxe" in l:
+                          continue
+                      l = l.replace("Binaries/sheng/MdeModulePkg/", "MdeModulePkg/")
+                      if rel in ("Include/APRIORI.inc", "Include/RAW.inc") and "Binaries/sheng/" in l:
+                          continue
+                      out.append(l)
+                  p.write_text("\n".join(out) + "\n")
+          assert "DarwinBootPkg/Driver/DarwinBoot.inf" in (pkg / "sheng.dsc").read_text(), "DarwinBoot missing from sheng.dsc!"
+          assert "DarwinBootPkg/Driver/DarwinBoot.inf" in (pkg / "Include/DXE.inc").read_text(), "DarwinBoot missing from DXE.inc!"
+
+          # 3. Wire AcpiTableDxe + AcpiPlatformDxe + ShengWinAcpiTables + Open-Source UFS + Deferred Windows PCIe0 Prep into sheng.fdf
+          shutil.copy2("winuefi/Include/BootResetCore.h", pkg / "Include/BootResetCore.h")
+          shutil.copy2("winuefi/Include/ShengHwInfo.h", pkg / "Include/ShengHwInfo.h")
+          shutil.copy2("winuefi/Include/ShengWindowsPrep.h", pkg / "Include/ShengWindowsPrep.h")
+          shutil.copytree("winuefi/Drivers/ShengUfsHcDxe", pkg / "Drivers/ShengUfsHcDxe", dirs_exist_ok=True)
+          shutil.copytree("winuefi/Drivers/ShengPcie0Dxe", pkg / "Drivers/ShengPcie0Dxe", dirs_exist_ok=True)
+          fdf = pkg / "sheng.fdf"
+          txt = fdf.read_text()
+          if "7E374E25-8E01-4FEE-87F2-390C23C606CD" not in txt:
+              # Install core ACPI tables + GICv2m MSI Frame (APIC_Gicv2m) + Sheng PCIe0 ECAM (MCFG_Sheng)
+              safe_aml = {"APIC_Gicv2m.aml", "FACP.aml", "GTDT.aml", "PPTT.aml", "DSDT_MTP.aml", "SSDT_Sheng.aml", "MCFG_Sheng.aml"}
+              aml_sections = "\n".join(
+                  f"    SECTION RAW = shengPkg/AcpiTables/{name}"
+                  for name in sorted(p.name for p in acpi_dst.glob("*.aml") if p.name in safe_aml)
+              )
+              txt = txt.replace(
+                  "  # SmBios",
+                  "  # Open-Source SM8550 UFS Block I/O + PCIe0 ECAM Bring-up for WCN7850\n"
+                  "  INF shengPkg/Drivers/ShengUfsHcDxe/ShengUfsHcDxe.inf\n"
+                  "  INF shengPkg/Drivers/ShengPcie0Dxe/ShengPcie0Dxe.inf\n"
+                  "  INF MdeModulePkg/Bus/Ufs/UfsPassThruDxe/UfsPassThruDxe.inf\n"
+                  "  INF MdeModulePkg/Bus/Scsi/ScsiBusDxe/ScsiBusDxe.inf\n"
+                  "  INF MdeModulePkg/Bus/Scsi/ScsiDiskDxe/ScsiDiskDxe.inf\n\n"
+                  "  # ACPI Tables (Kailua + Sheng Windows SSDT + MCFG_Sheng + IORT_Sheng)\n"
+                  "  INF MdeModulePkg/Universal/Acpi/AcpiTableDxe/AcpiTableDxe.inf\n"
+                  "  INF MdeModulePkg/Universal/Acpi/AcpiPlatformDxe/AcpiPlatformDxe.inf\n"
+                  "  FILE FREEFORM = 7E374E25-8E01-4FEE-87F2-390C23C606CD {\n"
+                  f"{aml_sections}\n"
+                  "  }\n\n"
+                  "  # SmBios",
+                  1,
+              )
+              fdf.write_text(txt)
+          else:
+              # Incremental container rebuild: ensure ShengPcie0Dxe + MCFG_Sheng + IORT_Sheng are present
+              if "ShengPcie0Dxe.inf" not in txt:
+                  txt = txt.replace(
+                      "  INF shengPkg/Drivers/ShengUfsHcDxe/ShengUfsHcDxe.inf\n",
+                      "  INF shengPkg/Drivers/ShengUfsHcDxe/ShengUfsHcDxe.inf\n"
+                      "  INF shengPkg/Drivers/ShengPcie0Dxe/ShengPcie0Dxe.inf\n",
+                      1,
+                  )
+              if "MCFG_Sheng.aml" not in txt:
+                  txt = txt.replace(
+                      "    SECTION RAW = shengPkg/AcpiTables/SSDT_Sheng.aml",
+                      "    SECTION RAW = shengPkg/AcpiTables/IORT_Sheng.aml\n"
+                      "    SECTION RAW = shengPkg/AcpiTables/MCFG_Sheng.aml\n"
+                      "    SECTION RAW = shengPkg/AcpiTables/SSDT_Sheng.aml",
+                      1,
+                  )
+              fdf.write_text(txt)
+
+          # 4. Ensure AcpiTableDxe + AcpiPlatformDxe + Open-Source UFS + PCIe0 + SHENG_BOOT_GUARD=1 + PcdPlatformType="WP" are built in sheng.dsc
+          dsc = pkg / "sheng.dsc"
+          dtxt = dsc.read_text().replace("DEFINE SHENG_BOOT_GUARD         = 0", "DEFINE SHENG_BOOT_GUARD         = 1")
+          dtxt = dtxt.replace('gQcomPkgTokenSpaceGuid.PcdPlatformType|"LA"', 'gQcomPkgTokenSpaceGuid.PcdPlatformType|"WP"')
+          if "ShengUfsHcDxe.inf" not in dtxt:
+              dtxt += (
+                  "\n[LibraryClasses.common]\n"
+                  "  UefiScsiLib|MdePkg/Library/UefiScsiLib/UefiScsiLib.inf\n"
+                  "\n[Components.common]\n"
+                  "  shengPkg/Drivers/ShengUfsHcDxe/ShengUfsHcDxe.inf\n"
+                  "  shengPkg/Drivers/ShengPcie0Dxe/ShengPcie0Dxe.inf\n"
+                  "  MdeModulePkg/Bus/Ufs/UfsPassThruDxe/UfsPassThruDxe.inf\n"
+                  "  MdeModulePkg/Bus/Scsi/ScsiBusDxe/ScsiBusDxe.inf\n"
+                  "  MdeModulePkg/Bus/Scsi/ScsiDiskDxe/ScsiDiskDxe.inf\n"
+                  "  MdeModulePkg/Universal/Acpi/AcpiTableDxe/AcpiTableDxe.inf\n"
+                  "  MdeModulePkg/Universal/Acpi/AcpiPlatformDxe/AcpiPlatformDxe.inf\n"
+              )
+              dsc.write_text(dtxt)
+          elif "ShengPcie0Dxe.inf" not in dtxt:
+              dtxt = dtxt.replace(
+                  "  shengPkg/Drivers/ShengUfsHcDxe/ShengUfsHcDxe.inf\n",
+                  "  shengPkg/Drivers/ShengUfsHcDxe/ShengUfsHcDxe.inf\n"
+                  "  shengPkg/Drivers/ShengPcie0Dxe/ShengPcie0Dxe.inf\n",
+                  1,
+              )
+              dsc.write_text(dtxt)
+          # 5. Map SM8550 UFSHCI MMIO + GCC + PCIe0 PARF/PHY + PCIe0 ECAM/MEM and carve out RSRV3 + cap unvalidated 5th GiB in MemoryMapLib.c!
+          mml = pkg / "Library/MemoryMapLib/MemoryMapLib.c"
+          mtxt = mml.read_text()
+          if "0x01D80000" not in mtxt:
+              mtxt = mtxt.replace(
+                  '{"CRYPTO0 CRYPTO",',
+                  '{"UFS_MEM_UFS", 0x01D80000, 0x00040000, AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE},\n  {"CRYPTO0 CRYPTO",',
+                  1,
+              )
+          if '"GCC"' not in mtxt:
+              mtxt = mtxt.replace(
+                  '{"IPC_ROUTER_TOP",',
+                  '{"GCC", 0x00100000, 0x00100000, AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE},\n  {"IPC_ROUTER_TOP",',
+                  1,
+              )
+          if "0x01C00000" not in mtxt:
+              mtxt = mtxt.replace(
+                  '{"UFS_MEM_UFS",',
+                  '{"PCIE0_PARF_PHY", 0x01C00000, 0x00020000, AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE},\n  {"UFS_MEM_UFS",',
+                  1,
+              )
+          if "0x60000000" not in mtxt:
+              mtxt = mtxt.replace(
+                  '{"APSS_HM",',
+                  '{"APSS_HM",',
+                  1,
+              )
+              mtxt = mtxt.replace(
+                  '{"NOMAP 811D0000",',
+                  '{"PCIE0_ECAM_MEM", 0x60000000, 0x04000000, AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE},\n  {"NOMAP 811D0000",',
+                  1,
+              )
+          # Use exact verified System RAM from live sheng /proc/iomem: 0xE7CB0000..0xFB800000 (exclude non-RAM 0xE671D000..0xE7CAFFFF and reserved 0xFB800000..0xFF7FFFFF!)
+          mtxt = mtxt.replace(
+              '{"DRAM gap 0xE671D000", 0xE671D000, 0x190E3000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},',
+              '{"DRAM gap 0xE7CB0000", 0xE7CB0000, 0x13B50000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},\n'
+              '  {"Reserved 0xFB800000", 0xFB800000, 0x04000000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK_XN},',
+          )
+          # Keep full high DRAM bank across 8/12/16/24 GB SKUs (no 1 GiB top cut!)
+          # Unlock full RAM dynamically from live ABL FDT in ShengPrepareMemoryMap (make ShengInitrd optional when ramdisk_size=0!)
+          old_initrd_chk = '      FreeCount == 0 || !ShengInitrd (Fdt, &Inputs[0])) { return; }'
+          new_initrd_chk = '      FreeCount == 0) { return; }\n  Inputs[0] = (SHENG_RAM_RANGE){0, 0};\n  BOOLEAN HasInitrd = ShengInitrd (Fdt, &Inputs[0]);'
+          if old_initrd_chk in mtxt:
+              mtxt = mtxt.replace(old_initrd_chk, new_initrd_chk, 1)
+              mtxt = mtxt.replace(
+                  '  for (UINTN I = 0; I < ARRAY_SIZE (Inputs); I++) {\n',
+                  '  for (UINTN I = 0; I < ARRAY_SIZE (Inputs); I++) {\n    if (I == 0 && !HasInitrd) { continue; }\n',
+                  1,
+              )
+          mml.write_text(mtxt)
+
+          # 5a. Install authoritative Sheng MemoryMapLib, ShengPlatformSecLib (SMMU bypass + daily/test switch), and ShengBootGuardDxe
+          shutil.copy2("winuefi/Library/MemoryMapLib/MemoryMapLib.c", pkg / "Library/MemoryMapLib/MemoryMapLib.c")
+          shutil.copy2("winuefi/Library/ShengPlatformSecLib/ShengPlatformSecLib.c", pkg / "Library/ShengPlatformSecLib/ShengPlatformSecLib.c")
+          shutil.copy2("winuefi/Drivers/ShengBootGuardDxe/ShengBootGuardDxe.c", pkg / "Drivers/ShengBootGuardDxe/ShengBootGuardDxe.c")
+
+          # 5a2. On UFS 4.0 already initialized by ABL (SkipLinkStartup=TRUE), a second SetFlag(fDeviceInit) returns
+          # OCS=0, QueryResp=0xFF (General Failure). Skip UfsFinishDeviceInitialization when SkipLinkStartup is set!
+          ufs_pt = Path("uefi-src/Mu_Basecore/MdeModulePkg/Bus/Ufs/UfsPassThruDxe/UfsPassThru.c")
+          utxt = ufs_pt.read_text().replace("\r\n", "\n")
+          old_init = (
+              "  Status = UfsFinishDeviceInitialization (Private);\n"
+              "  if (EFI_ERROR (Status)) {\n"
+              '    DEBUG ((DEBUG_ERROR, "Device failed to finish initialization, Status = %r\\n", Status));\n'
+              "    goto Error;\n"
+              "  }"
+          )
+          new_init = (
+              "  if ((mUfsHcPlatform == NULL) || !mUfsHcPlatform->SkipLinkStartup) {\n"
+              "    Status = UfsFinishDeviceInitialization (Private);\n"
+              "    if (EFI_ERROR (Status)) {\n"
+              '      DEBUG ((DEBUG_ERROR, "Device failed to finish initialization, Status = %r\\n", Status));\n'
+              "      goto Error;\n"
+              "    }\n"
+              "  } else {\n"
+              "    /* ABL leaves UFS 4.0 in UFS-Sleep/PowerDown on ExitBootServices; wake to UFS-Active via SSU to WLUN 0xD0! */\n"
+              "    EFI_EXT_SCSI_PASS_THRU_SCSI_REQUEST_PACKET SsuPkt;\n"
+              "    UINT8 SsuCdb[6] = { 0x1B, 0x00, 0x00, 0x00, 0x10, 0x00 };\n"
+              "    UINT8 SsuSense[32];\n"
+              "    ZeroMem (&SsuPkt, sizeof (SsuPkt));\n"
+              "    ZeroMem (SsuSense, sizeof (SsuSense));\n"
+              "    SsuPkt.Timeout         = UFS_TIMEOUT;\n"
+              "    SsuPkt.Cdb             = SsuCdb;\n"
+              "    SsuPkt.CdbLength       = sizeof (SsuCdb);\n"
+              "    SsuPkt.DataDirection   = EFI_EXT_SCSI_DATA_DIRECTION_READ;\n"
+              "    SsuPkt.SenseData       = SsuSense;\n"
+              "    SsuPkt.SenseDataLength = sizeof (SsuSense);\n"
+              "    Status = UfsExecScsiCmds (Private, UFS_WLUN_UFS_DEV, &SsuPkt, NULL);\n"
+              '    DEBUG ((DEBUG_ERROR, "UfsPassThru: SSU(Active, 0xD0) -> %r TargetSt=%x SK=%x ASC=%x\\n", Status, SsuPkt.TargetStatus, SsuSense[2], SsuSense[12]));\n'
+              "  }"
+          )
+          if "SkipLinkStartup" not in utxt:
+              assert old_init in utxt, "Failed to locate UfsFinishDeviceInitialization call in UfsPassThru.c!"
+              ufs_pt.write_text(utxt.replace(old_init, new_init, 1))
+
+          # 5a3. Use SIMPLE task attribute (0x00, matching Linux ufshcd) instead of ORDERED (BIT0) in UfsInitCommandUpiu,
+          # and print OCS/Resp/Status/Lun/Cdb[0] if Target Failure ever occurs.
+          ufs_hci = Path("uefi-src/Mu_Basecore/MdeModulePkg/Bus/Ufs/UfsPassThruDxe/UfsPassThruHci.c")
+          htxt = ufs_hci.read_text().replace("\r\n", "\n")
+          htxt = htxt.replace("Flags = BIT0 | BIT6;", "Flags = BIT6;")
+          htxt = htxt.replace("Flags = BIT0 | BIT5;", "Flags = BIT5;")
+          htxt = htxt.replace("Flags = BIT0;", "Flags = 0;")
+          htxt = htxt.replace(
+              'DEBUG ((DEBUG_ERROR, "UfsExecScsiCmds() fails with Target Failure\\n"));',
+              'DEBUG ((DEBUG_ERROR, "UfsExecScsiCmds() TargetFail LUN=%x CDB0=%x OCS=%x Resp=%x St=%x\\n", Lun, ((UINT8 *)Packet->Cdb)[0], TransReq->Trd->Ocs, Response->Response, Response->Status));',
+          )
+          ufs_hci.write_text(htxt)
+
+          # 5a3b. Cap ScsiDiskDxe per-command transfer length to 2 MiB (512 x 4K blocks) across all
+          # sync/async Read/Write loops so bootmgfw.efi/bootaa64.efi reading a 600+ MiB boot.wim in
+          # a single ReadBlocks() into >4 GiB RAM never overflows ShengUfsMap's <4 GiB bounce buffer
+          # (EFI_OUT_OF_RESOURCES -> EFI_DEVICE_ERROR -> Windows Boot Manager 0xc0000185!).
+          scsi_disk = Path("uefi-src/Mu_Basecore/MdeModulePkg/Bus/Scsi/ScsiDiskDxe/ScsiDisk.c")
+          stxt = scsi_disk.read_text().replace("\r\n", "\n")
+          old_maxblk = (
+              "  if (!ScsiDiskDevice->Cdb16Byte) {\n"
+              "    MaxBlock = 0xFFFF;\n"
+              "  } else {\n"
+              "    MaxBlock = 0xFFFFFFFF;\n"
+              "  }"
+          )
+          new_maxblk = (
+              "  if (!ScsiDiskDevice->Cdb16Byte) {\n"
+              "    MaxBlock = 0xFFFF;\n"
+              "  } else {\n"
+              "    MaxBlock = 0xFFFFFFFF;\n"
+              "  }\n"
+              "  if (BlockSize != 0 && MaxBlock > (0x200000U / BlockSize)) {\n"
+              "    MaxBlock = 0x200000U / BlockSize;\n"
+              "  }"
+          )
+          if "0x200000U / BlockSize" not in stxt:
+              assert stxt.count(old_maxblk) >= 2, f"Expected MaxBlock blocks in ScsiDisk.c, found {stxt.count(old_maxblk)}"
+              scsi_disk.write_text(stxt.replace(old_maxblk, new_maxblk))
+
+          # 5a4. Mirror FrameBufferSerialPortLib output to 0xA7605000 (32 KiB Log Buffer) flushed to DRAM
+          # AND silence ALL framebuffer debug text so ZERO Mu-Silicium/KEP logs ever draw onto screen or Windows spinner!
+          fb_ser = Path("uefi-src/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.c")
+          if fb_ser.is_file():
+              ftxt = fb_ser.read_text().replace("\r\n", "\n")
+              mirror = (
+                  "  {\n"
+                  "    volatile UINT32 *LogHdr = (volatile UINT32 *)(UINTN)0xA7605000ULL;\n"
+                  "    UINT8 *LogRing = (UINT8 *)(UINTN)0xA7605010ULL;\n"
+                  "    if (LogHdr[0] != 0x474C4853U) { LogHdr[0] = 0x474C4853U; LogHdr[1] = 0; }\n"
+                  "    UINT32 Pos = LogHdr[1];\n"
+                  "    for (UINTN k = 0; k < NumberOfBytes; k++) { LogRing[Pos % 0x6FF0U] = Buffer[k]; Pos++; }\n"
+                  "    LogHdr[1] = Pos;\n"
+                  "    WriteBackDataCacheRange ((VOID *)(UINTN)0xA7605000ULL, 0x7000U);\n"
+                  "  }\n"
+                  "#ifndef SHENG_VERBOSE_FB\n"
+                  "  if (InterruptState) {\n"
+                  "    ArmEnableInterrupts ();\n"
+                  "  }\n"
+                  "  /* SHENG_SILENT_FB: never draw Mu-Silicium or KernelErrataPatcherLib debug logs onto screen */\n"
+                  "  return NumberOfBytes;\n"
+                  "#endif\n\n"
+                  "  // Write Debug Message to Frame Buffer"
+              )
+              if "0x474C4853U" not in ftxt:
+                  assert "  // Write Debug Message to Frame Buffer" in ftxt, "FrameBufferSerialPortLib hook missing!"
+                  fb_ser.write_text(ftxt.replace("  // Write Debug Message to Frame Buffer", mirror, 1))
+              elif "SHENG_SILENT_FB" not in ftxt:
+                  assert "  // Write Debug Message to Frame Buffer" in ftxt, "FrameBufferSerialPortLib hook missing!"
+                  fb_ser.write_text(ftxt.replace(
+                      "  // Write Debug Message to Frame Buffer",
+                      "#ifndef SHENG_VERBOSE_FB\n"
+                      "  if (InterruptState) {\n"
+                      "    ArmEnableInterrupts ();\n"
+                      "  }\n"
+                      "  /* SHENG_SILENT_FB: never draw Mu-Silicium or KernelErrataPatcherLib debug logs onto screen */\n"
+                      "  return NumberOfBytes;\n"
+                      "#endif\n\n"
+                      "  // Write Debug Message to Frame Buffer",
+                      1,
+                  ))
+
+          # 5a5. Verify ShengBootGuardDxe disables WDT on ExitBootServices()
+          bg_c = pkg / "Drivers/ShengBootGuardDxe/ShengBootGuardDxe.c"
+          assert "BR_WDT_DISABLE" in bg_c.read_text(), "ShengBootGuardDxe.c missing BR_WDT_DISABLE!"
+
+          # 5a6. Fix KernelErrataPatcherLib MemoryAttribute for Germanium (TransferToKernelOffset=0x80 < ShellCodeSize=0x440,
+          # so NewTransferToKernelAddr lands in the PE header page mWinloadBase-0x1000 which is RO+XP!).
+          # Clear RO|XP across [mWinloadBase - 0x1000, WinloadLength + 0x1000], bump MAX_LOADER_RANGES=256, and log with DEBUG_ERROR.
+          kep_dir = Path("uefi-src/Silicon/Silicium/SiliciumPkg/Library/KernelErrataPatcherLib")
+          ma_c = kep_dir / "MemoryAttribute.c"
+          if ma_c.is_file():
+              mtxt = ma_c.read_text().replace("\r\n", "\n")
+              old_ma = (
+                  "  UINTN WinloadLength = ALIGN_VALUE ((mWinloadEnd - mWinloadBase), EFI_PAGE_SIZE);\n\n"
+                  "  // Set / Clear Read-Only Memory Attribute\n"
+                  "  return Enable ? mMemoryAttributeProtocol->SetMemoryAttributes   (mMemoryAttributeProtocol, mWinloadBase, WinloadLength, EFI_MEMORY_RO)\n"
+                  "                : mMemoryAttributeProtocol->ClearMemoryAttributes (mMemoryAttributeProtocol, mWinloadBase, WinloadLength, EFI_MEMORY_RO);"
+              )
+              new_ma = (
+                  "  EFI_PHYSICAL_ADDRESS PatchBase = (mWinloadBase >= EFI_PAGE_SIZE) ? (mWinloadBase - EFI_PAGE_SIZE) : mWinloadBase;\n"
+                  "  UINTN WinloadLength = ALIGN_VALUE ((mWinloadEnd - PatchBase), EFI_PAGE_SIZE);\n\n"
+                  "  // Clear RO|XP when unprotecting (so PE header page at mWinloadBase-0x1000 is writable & executable for Germanium shellcode!)\n"
+                  "  return Enable ? mMemoryAttributeProtocol->SetMemoryAttributes   (mMemoryAttributeProtocol, PatchBase, WinloadLength, EFI_MEMORY_RO)\n"
+                  "                : mMemoryAttributeProtocol->ClearMemoryAttributes (mMemoryAttributeProtocol, PatchBase, WinloadLength, EFI_MEMORY_RO | EFI_MEMORY_XP);"
+              )
+              if "PatchBase" not in mtxt:
+                  assert old_ma in mtxt, "Failed to locate SetWinloadProtection in MemoryAttribute.c!"
+                  ma_c.write_text(mtxt.replace(old_ma, new_ma, 1))
+          kh = kep_dir / "KernelErrataPatcherLib.h"
+          if kh.is_file():
+              kh.write_text(kh.read_text().replace("#define MAX_LOADER_RANGES 64", "#define MAX_LOADER_RANGES 256"))
+          for kname in ("KernelErrataPatcherLib.c", "Winload.c"):
+              kp = kep_dir / kname
+              if kp.is_file():
+                  kp.write_text(kp.read_text().replace("EFI_D_WARN", "DEBUG_ERROR"))
+          kc = kep_dir / "KernelErrataPatcherLib.c"
+          if kc.is_file():
+              ktxt = kc.read_text().replace("\r\n", "\n")
+              ktxt = ktxt.replace(
+                  "  // Verify Winload Memory Range\n  if (mWinloadBase == 0 || mWinloadEnd == 0) {",
+                  '  DEBUG ((DEBUG_ERROR, "[KEP] EBS Hook: mWinloadBase=0x%p mWinloadEnd=0x%p\\n", mWinloadBase, mWinloadEnd));\n  if (mWinloadBase == 0 || mWinloadEnd == 0) {',
+                  1,
+              )
+              kc.write_text(ktxt)
+
+          # 5b. Auto-boot Windows (\EFI\Microsoft\Boot\bootmgfw.efi or \EFI\Boot\bootaa64.efi) from ANY mounted FAT32 volume
+          # (including Android 'super' or 'rescue' partitions whose GPT TypeGUID is not standard ESP).
+          pbm_dir = Path("uefi-src/Silicon/Qualcomm/QcomPkg/Library/PlatformBootManagerLib")
+          pbm_inf = pbm_dir / "PlatformBootManagerLib.inf"
+          pbm_c   = pbm_dir / "PlatformBootManager.c"
+          itxt = pbm_inf.read_text().replace("\r\n", "\n")
+          if "MdeModulePkg/MdeModulePkg.dec" not in itxt:
+              itxt = itxt.replace("[Packages]\n", "[Packages]\n  MdeModulePkg/MdeModulePkg.dec\n", 1)
+          if "UniXNUPkg/UniXNUPkg.dec" not in itxt:
+              itxt = itxt.replace("[Packages]\n", "[Packages]\n  UniXNUPkg/UniXNUPkg.dec\n", 1)
+          if "DevicePathLib" not in itxt:
+              itxt = itxt.replace("[LibraryClasses]\n", "[LibraryClasses]\n  DevicePathLib\n  MemoryAllocationLib\n  PrintLib\n  UefiLib\n  CacheMaintenanceLib\n", 1)
+          elif "CacheMaintenanceLib" not in itxt:
+              itxt = itxt.replace("[LibraryClasses]\n", "[LibraryClasses]\n  CacheMaintenanceLib\n", 1)
+          if "gEfiSimpleFileSystemProtocolGuid" not in itxt:
+              itxt += "\n[Protocols]\n  gEfiSimpleFileSystemProtocolGuid\n  gEfiBlockIoProtocolGuid\n  gEfiExtScsiPassThruProtocolGuid\n  gEdkiiUfsHostControllerProtocolGuid\n  gEfiUfsDeviceConfigProtocolGuid\n  gEfiSimpleTextInProtocolGuid\n  gEfiGraphicsOutputProtocolGuid\n  gUniXNULoaderProtocolGuid\n"
+          else:
+              if "gEfiUfsDeviceConfigProtocolGuid" not in itxt:
+                  itxt = itxt.replace("gEdkiiUfsHostControllerProtocolGuid\n", "gEdkiiUfsHostControllerProtocolGuid\n  gEfiUfsDeviceConfigProtocolGuid\n", 1)
+              if "gEfiSimpleTextInProtocolGuid" not in itxt:
+                  itxt = itxt.replace("gEdkiiUfsHostControllerProtocolGuid\n", "gEdkiiUfsHostControllerProtocolGuid\n  gEfiSimpleTextInProtocolGuid\n", 1)
+              if "gEfiGraphicsOutputProtocolGuid" not in itxt:
+                  itxt = itxt.replace("gEfiSimpleTextInProtocolGuid\n", "gEfiSimpleTextInProtocolGuid\n  gEfiGraphicsOutputProtocolGuid\n", 1)
+              if "gUniXNULoaderProtocolGuid" not in itxt:
+                  itxt = itxt.replace("gEfiGraphicsOutputProtocolGuid\n", "gEfiGraphicsOutputProtocolGuid\n  gUniXNULoaderProtocolGuid\n", 1)
+          if "gEfiGlobalVariableGuid" not in itxt:
+              if "[Guids]\n" in itxt:
+                  itxt = itxt.replace("[Guids]\n", "[Guids]\n  gEfiGlobalVariableGuid\n", 1)
+              else:
+                  itxt += "\n[Guids]\n  gEfiGlobalVariableGuid\n"
+          pbm_inf.write_text(itxt)
+          shutil.copy2(pkg / "Include/ShengBootGuard.h", pbm_dir / "ShengBootGuard.h")
+          shutil.copy2("winuefi/Include/BootResetCore.h", pbm_dir / "BootResetCore.h")
+          shutil.copy2("winuefi/Include/ShengHwInfo.h", pbm_dir / "ShengHwInfo.h")
+          shutil.copy2("winuefi/Include/ShengWindowsPrep.h", pbm_dir / "ShengWindowsPrep.h")
+          shutil.copy2("winuefi/Include/SharkyBootMenuFont.h", pbm_dir / "SharkyBootMenuFont.h")
+          shutil.copy2("winuefi/Include/SharkyBootMenuBrand.h", pbm_dir / "SharkyBootMenuBrand.h")
+          shutil.copy2("winuefi/Include/SharkyBootMenuBg.h", pbm_dir / "SharkyBootMenuBg.h")
+          shutil.copy2("winuefi/Include/SharkyBootMenu.h", pbm_dir / "SharkyBootMenu.h")
+          shutil.copy2("winuefi/Include/SharkyBootConfig.h", pbm_dir / "SharkyBootConfig.h")
+          shutil.copy2("winuefi/Include/SharkySlotCore.h", pbm_dir / "SharkySlotCore.h")
+          shutil.copy2("winuefi/Include/ShengWn8030Kbd.h", pbm_dir / "ShengWn8030Kbd.h")
+          ctxt = pbm_c.read_text().replace("\r\n", "\n")
+          helper = "/* SHENG_AB_START */\n" + Path("winuefi/Include/ShengAutoBoot.c").read_text() + "\n/* SHENG_AB_END */"
+          if "/* SHENG_AB_START */" in ctxt:
+              ctxt = re.sub(r"/\* SHENG_AB_START \*/.*?/\* SHENG_AB_END \*/", lambda _: helper, ctxt, flags=re.S)
+              pbm_c.write_text(ctxt)
+          elif "ShengTryBootFromAllFs" in ctxt:
+              # Upgrade legacy un-marked injection cleanly via git checkout of PlatformBootManager.c
+              import subprocess as _sp
+              _sp.run(["git", "-C", "uefi-src/Silicon/Qualcomm/QcomPkg", "checkout", "--", "Library/PlatformBootManagerLib/PlatformBootManager.c"], check=False)
+              ctxt = pbm_c.read_text().replace("\r\n", "\n")
+              ctxt = ctxt.replace(
+                  "#include <Library/RfsProtectionLib.h>\n",
+                  "#include <Library/RfsProtectionLib.h>\n" + helper + "\n",
+                  1,
+              )
+              ctxt = ctxt.replace(
+                  "  // Init SD Card\n  gBS->SignalEvent (InitEvent);\n  gBS->CloseEvent  (InitEvent);\n\n  return NULL;",
+                  "  // Init SD Card\n  gBS->SignalEvent (InitEvent);\n  gBS->CloseEvent  (InitEvent);\n\n  ShengTryBootFromAllFs ();\n  return NULL;",
+                  1,
+              )
+              ctxt = ctxt.replace(
+                  "VOID\nEFIAPI\nDeviceBootManagerUnableToBoot ()\n{\n  return;\n}",
+                  "VOID\nEFIAPI\nDeviceBootManagerUnableToBoot ()\n{\n  ShengTryBootFromAllFs ();\n  return;\n}",
+                  1,
+              )
+              pbm_c.write_text(ctxt)
+          else:
+              ctxt = ctxt.replace(
+                  "#include <Library/RfsProtectionLib.h>\n",
+                  "#include <Library/RfsProtectionLib.h>\n" + helper + "\n",
+                  1,
+              )
+              ctxt = ctxt.replace(
+                  "  // Init SD Card\n  gBS->SignalEvent (InitEvent);\n  gBS->CloseEvent  (InitEvent);\n\n  return NULL;",
+                  "  // Init SD Card\n  gBS->SignalEvent (InitEvent);\n  gBS->CloseEvent  (InitEvent);\n\n  ShengTryBootFromAllFs ();\n  return NULL;",
+                  1,
+              )
+              ctxt = ctxt.replace(
+                  "VOID\nEFIAPI\nDeviceBootManagerUnableToBoot ()\n{\n  return;\n}",
+                  "VOID\nEFIAPI\nDeviceBootManagerUnableToBoot ()\n{\n  ShengTryBootFromAllFs ();\n  return;\n}",
+                  1,
+              )
+              pbm_c.write_text(ctxt)
+          assert pbm_c.read_text().count("ShengTryBootFromAllFs") == 3, "Failed to patch PlatformBootManager.c!"
+
+          # 6. Install authentic sheng.dtb (with splash_region) for ABL handoff
+          dtb_dst = Path("uefi-src/Resources/DTBs")
+          dtb_dst.mkdir(parents=True, exist_ok=True)
+          shutil.copy2("winuefi/Resources/sheng.dtb", dtb_dst / "sheng.dtb")
+          print("Patched uefi-sheng cleanly for Windows 11 ARM64 + sheng.dtb + AutoBoot")
+          PY
+
+      - name: Build Mu-Silicium sheng UEFI (DEBUG, with early boot guard & FB console)
+        run: |
+          cd uefi-src
+          pip3 install --break-system-packages -r pip-requirements.txt
+          export CLANGPDB_AARCH64_PREFIX=aarch64-linux-gnu-
+          python3 ./build_uefi.py -d sheng -r DEBUG
+
+      - name: Package Daily (UEFI-sheng.img) and Test (UEFI-sheng-test.img) Android Boot Images
+        run: |
+          make -C uefi-src/BootShim REQUIRES_KERNEL_HEADER=1 FD_BASE=0xA7100000 FD_SIZE=0x00300000
+          mkdir -p out_uefi
+          cp uefi-src/BootShim/BootShim.bin out_uefi/BootShim.bin
+          cp winuefi/BootShim/BootShim.Dualboot.bin out_uefi/BootShim.Dualboot.bin
+          python3 - out_uefi/BootShim.Dualboot.bin << 'PY'
+          import sys, struct
+          d = open(sys.argv[1], "rb").read()
+          assert 112 <= len(d) <= 512 and len(d) % 16 == 0, f"bad dualboot shim size {len(d)}"
+          code0, _, _, _, _, sb, ss, _, arm64, _, sig, _, _, _, ext = struct.unpack_from("<IIQQQQQQ4sI8sQQQ8s", d, 0)
+          assert (code0 & 0xFC000000) == 0x14000000
+          assert sb == 0xA7100000 and ss == 0x00300000
+          assert arm64 == b"ARMd" and sig == b"EDK2-MSM" and ext == b"SHKYDB01"
+          print(f"[OK] Verified BootShim.Dualboot.bin ({len(d)} B, FD_BASE=0x{sb:x}, FD_SIZE=0x{ss:x})")
+          PY
+          pack_img() {
+            local fd_path="$1"
+            local out_name="$2"
+            cat uefi-src/BootShim/BootShim.bin "$fd_path" | gzip -9 -c > out_uefi/uefi.fd.gz
+            cat out_uefi/uefi.fd.gz winuefi/Resources/sheng.dtb > out_uefi/uefi_kernel_dtb
+            OUT_IMG="out_uefi/${out_name}" python3 - << 'PY'
+          import os, struct
+          from pathlib import Path
+          k = Path("out_uefi/uefi_kernel_dtb").read_bytes()
+          psize = 4096
+          def pad(b):
+              rem = len(b) % psize
+              return b + (b"\x00" * (psize - rem) if rem else b"")
+          # Android Boot Image v4 header (1584 bytes padded to 4096) — required by HyperOS 3 (OS3.0.303.0+) ABL!
+          hdr = bytearray(psize)
+          struct.pack_into("<8sIIII", hdr, 0, b"ANDROID!", len(k), 0, 0, 1584)
+          struct.pack_into("<I", hdr, 40, 4)  # header_version = 4
+          out = bytes(hdr) + pad(k)
+          assert struct.unpack_from("<I", out, 40)[0] == 4
+          Path(os.environ["OUT_IMG"]).write_bytes(out)
+          print("Packaged v4", os.environ["OUT_IMG"], "cleanly!")
+          PY
+            rm -f out_uefi/uefi.fd.gz out_uefi/uefi_kernel_dtb
+          }
+
+          FD=$(find uefi-src/Build/shengPkg -name "*.fd" | head -n 1)
+          echo "Built Universal Dynamic RAM (8/12/16/24 GB) FD=$FD"
+          cp "$FD" out_uefi/SILICIUM_UEFI.fd
+          pack_img "$FD" "UEFI-sheng.img"
+          # Backward-compatible aliases so legacy --ram 12 / --ram 16 callers work seamlessly
+          cp out_uefi/SILICIUM_UEFI.fd out_uefi/SILICIUM_UEFI_12GB.fd
+          cp out_uefi/SILICIUM_UEFI.fd out_uefi/SILICIUM_UEFI_16GB.fd
+          cp out_uefi/UEFI-sheng.img out_uefi/UEFI-sheng-12gb.img
+          cp out_uefi/UEFI-sheng.img out_uefi/UEFI-sheng-16gb.img
+
+          # Incremental rebuild with SHENG_FASTBOOT_TEST_BUILD + SHENG_VERBOSE_FB (on-screen SEC/DXE diagnostic log + 900s EBS watchdog)
+          sleep 1
+          BG_H1="uefi-src/Platforms/Xiaomi/shengPkg/Include/ShengBootGuard.h"
+          BG_H2="uefi-src/Silicon/Qualcomm/QcomPkg/Library/PlatformBootManagerLib/ShengBootGuard.h"
+          FB_SER="uefi-src/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.c"
+          { echo "#define SHENG_FASTBOOT_TEST_BUILD 1"; cat "$BG_H1"; } > "${BG_H1}.tmp" && mv "${BG_H1}.tmp" "$BG_H1"
+          cp "$BG_H1" "$BG_H2"
+          { echo "#define SHENG_VERBOSE_FB 1"; cat "$FB_SER"; } > "${FB_SER}.tmp" && mv "${FB_SER}.tmp" "$FB_SER"
+          (cd uefi-src && export CLANGPDB_AARCH64_PREFIX=aarch64-linux-gnu- && python3 ./build_uefi.py -d sheng -r DEBUG)
+          FD_TEST=$(find uefi-src/Build/shengPkg -name "*.fd" | head -n 1)
+          echo "Built Test FD=$FD_TEST"
+          cp "$FD_TEST" out_uefi/SILICIUM_UEFI_TEST.fd
+          pack_img "$FD_TEST" "UEFI-sheng-test.img"
+          ls -lh out_uefi/
+
+      - name: Upload ACPI & UEFI artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: uefi-sheng-artifacts
+          path: |
+            winuefi/AcpiTables/*.aml
+            out_uefi/*
