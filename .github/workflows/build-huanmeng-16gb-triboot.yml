@@ -160,6 +160,15 @@ jobs:
             --macos-last-lba "${{ inputs.macos_last_lba }}" \
             --data-gib "${{ inputs.data_gib }}"
 
+      - name: Pre-fetch pinned Ath12kWifi sources for the macOS runtime build
+        shell: bash
+        run: |
+          set -euo pipefail
+          WS="$GITHUB_WORKSPACE/huanmeng"
+          python3 "$WS/deps/Ath12kWifi/tools/fetch-sources.py"
+          test -d "$WS/deps/Ath12kWifi/deps/linux"
+          test -d "$WS/deps/Ath12kWifi/deps/freebsd"
+
       - name: Build macOS 27.3 Huanmeng payload and 16GB boot image
         shell: bash
         run: |
