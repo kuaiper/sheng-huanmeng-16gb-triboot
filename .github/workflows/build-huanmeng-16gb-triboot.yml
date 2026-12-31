@@ -165,6 +165,8 @@ jobs:
         run: |
           set -euo pipefail
           WS="$GITHUB_WORKSPACE/huanmeng"
+          export QCOM_DWC3_DIR="$WS/deps/QcomDwc3"
+          export ATH12K_WIFI_DIR="$WS/deps/Ath12kWifi"
           cd "$WS/UniXNU-sheng"
           MODULE_ARGS=(
             --local-module "ArmDTPlatform=$WS/deps/ArmDTPlatform"
