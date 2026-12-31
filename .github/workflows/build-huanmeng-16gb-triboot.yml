@@ -285,14 +285,13 @@ jobs:
         run: |
           set -euo pipefail
           TAG="huanmeng-16gb-triboot-${GITHUB_RUN_ID}"
-          gh release create "$TAG" \
+          URL="$(gh release create "$TAG" \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
             --draft \
             --title "Huanmeng macOS 27.3 16GB triple-boot build ${GITHUB_RUN_ID}" \
             --notes "Draft build for private installation on the owner's Xiaomi Pad 6S Pro (sheng). Download and verify SHA256SUMS. This release contains Apple macOS system images and must remain private/immutable." \
-            "$GITHUB_WORKSPACE/release"/*
-          URL="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url --jq .url)"
+            "$GITHUB_WORKSPACE/release"/*)"
           echo "### Draft release: $URL" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload failure logs
