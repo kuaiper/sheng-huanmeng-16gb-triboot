@@ -388,6 +388,12 @@ jobs:
           mdir -i wpe-build/winstage.img ::/WinSheng/esp-overlay/EFI/UniXNU | tee wpe-build/audit/overlay.txt
           mdir -i wpe-build/winstage.img ::/sources | tee wpe-build/audit/sources.txt
           mcopy -i wpe-build/winstage.img ::/WinShengPeInstall.cmd wpe-build/audit/WinShengPeInstall.cmd
+          mcopy -i wpe-build/winstage.img ::/WinSheng/BootShim.Dualboot.bin wpe-build/audit/BootShim.Dualboot.bin
+          mcopy -i wpe-build/winstage.img ::/WinSheng/UEFI-update.fd wpe-build/audit/UEFI-update.fd
+          mcopy -i wpe-build/winstage.img ::/WinSheng/UEFI-update.img wpe-build/audit/UEFI-update.img
+          echo 'bdce7741283ea1cd50be2fd7390ef49fcac28014d26d3af1e34fae50146e04bd  wpe-build/audit/BootShim.Dualboot.bin' | sha256sum -c -
+          echo 'a20595746cc3bbc7d38d0c0c0a1a4b20e4eace5fb864f2ce3d677d721b249c1b  wpe-build/audit/UEFI-update.fd' | sha256sum -c -
+          echo 'a80c5cf87eb25390b1bd6812e4887de92575e2eb46ca4fef8abc4486095edf49  wpe-build/audit/UEFI-update.img' | sha256sum -c -
           python3 - <<'PY'
           from pathlib import Path
 
