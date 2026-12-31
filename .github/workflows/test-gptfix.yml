@@ -1,0 +1,103 @@
+name: Test patched ARM64 WinShengGptFix build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Install ARM64 PE build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl clang-18 lld-18 llvm-18
+      - name: Fetch, patch and compile GptFix
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p src/tools src/drivers/GptGuard/src out
+          curl -fsSL --retry 5 \
+            https://raw.githubusercontent.com/SharkyWoA/SharkyWoA-sheng/da57b6cfb35bf2ea3a34a54215fd07a160764b2d/tools/WinShengGptFix.c \
+            -o src/tools/WinShengGptFix.c
+          curl -fsSL --retry 5 \
+            https://raw.githubusercontent.com/SharkyWoA/GptGuard/826e51d6ebfdb747465c1f171fa9f2c7b67a101e/src/WinShengGptCore.h \
+            -o src/drivers/GptGuard/src/WinShengGptCore.h
+          test "$(git hash-object src/tools/WinShengGptFix.c)" = "9a2977cabbcf3fbb21da3362362d70dd17e06bb3"
+          test "$(git hash-object src/drivers/GptGuard/src/WinShengGptCore.h)" = "9f2773fdf8706e4da625494c07b703076d573f8f"
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("src/tools/WinShengGptFix.c")
+          text = path.read_text(encoding="utf-8")
+          old = (
+              '    if (wstr_eq_ascii_ci(role, "dual-stage")) {\n'
+              '        int name_ok = gpt_entry_name_eq_ascii_ci(matched_ent, "winstage");\n'
+              '        return (name_ok && bytes >= (128ULL * 1024ULL * 1024ULL) && '
+              'bytes <= (16ULL * 1024ULL * 1024ULL * 1024ULL)) ? 1 : 0;\n'
+              '    }'
+          )
+          new = old.replace(
+              "bytes <= (16ULL * 1024ULL * 1024ULL * 1024ULL)",
+              "bytes <= (512ULL * 1024ULL * 1024ULL * 1024ULL)",
+          )
+          if text.count(old) != 1:
+              raise SystemExit(f"anchor count={text.count(old)}")
+          path.write_text(text.replace(old, new, 1), encoding="utf-8")
+          PY
+          clang-18 --target=aarch64-pc-windows-msvc \
+            -ffreestanding -fno-builtin -fno-stack-protector -mno-stack-arg-probe \
+            -O2 -Werror -c src/tools/WinShengGptFix.c -o out/WinShengGptFix.o
+          cat > out/kernel32.def <<'EOF'
+          LIBRARY kernel32.dll
+          EXPORTS
+          CreateFileW
+          ReadFile
+          WriteFile
+          DeviceIoControl
+          SetFilePointerEx
+          FlushFileBuffers
+          CloseHandle
+          GetStdHandle
+          GetLastError
+          GetCommandLineW
+          ExitProcess
+          EOF
+          cat > out/advapi32.def <<'EOF'
+          LIBRARY advapi32.dll
+          EXPORTS
+          RegOpenKeyExW
+          RegCreateKeyExW
+          RegQueryValueExW
+          RegSetValueExW
+          RegCloseKey
+          EOF
+          llvm-dlltool-18 -m arm64 -d out/kernel32.def -l out/kernel32.lib
+          llvm-dlltool-18 -m arm64 -d out/advapi32.def -l out/advapi32.lib
+          lld-link-18 /nodefaultlib /dynamicbase /nxcompat /timestamp:0 \
+            /subsystem:console,6.00 /osversion:6.0 /entry:mainCRTStartup \
+            /out:out/WinShengGptFix.exe \
+            out/WinShengGptFix.o out/kernel32.lib out/advapi32.lib
+          python3 - <<'PY'
+          import struct
+          from pathlib import Path
+          data = Path("out/WinShengGptFix.exe").read_bytes()
+          opt = struct.unpack_from("<I", data, 0x3C)[0] + 24
+          machine = struct.unpack_from("<H", data, opt - 20)[0]
+          os_ver = struct.unpack_from("<HH", data, opt + 40)
+          sub_ver = struct.unpack_from("<HH", data, opt + 48)
+          print(f"machine={machine:#x} os={os_ver} subsystem={sub_ver} bytes={len(data)}")
+          assert machine == 0xAA64 and os_ver == (6, 0) and sub_ver == (6, 0)
+          for token in (b"--verify-part", b"--verify-vol", b"--find-vol", b"--fix-disk"):
+              assert token in data, token
+          PY
+          sha256sum out/WinShengGptFix.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: patched-winsheng-gptfix
+          path: out/WinShengGptFix.exe
+          retention-days: 1
