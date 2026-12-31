@@ -1,0 +1,288 @@
+name: Build Huanmeng macOS 16GB triple-boot image
+
+on:
+  workflow_dispatch:
+    inputs:
+      data_gib:
+        description: "macOS persistent APFS Data size in GiB"
+        default: "248"
+        type: string
+      macos_part_bytes:
+        description: "Exact size of GPT partition 32 (macos), in bytes"
+        default: "306017447936"
+        type: string
+      macos_first_lba:
+        description: "First 4K LBA of GPT partition 32 (macos)"
+        default: "183034624"
+        type: string
+      macos_last_lba:
+        description: "Last 4K LBA of GPT partition 32 (macos)"
+        default: "257745914"
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: huanmeng-16gb-triboot-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 360
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      UNIXNU_IPSW_JOBS: "16"
+      UNIXNU_DATA_GIB: ${{ inputs.data_gib }}
+      UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+      UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out build driver
+        uses: actions/checkout@v4
+
+      - name: Validate inputs and secrets
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "${{ inputs.data_gib }}" =~ ^[0-9]+$ ]]
+          [[ "${{ inputs.macos_part_bytes }}" =~ ^[0-9]+$ ]]
+          [[ "${{ inputs.macos_first_lba }}" =~ ^[0-9]+$ ]]
+          [[ "${{ inputs.macos_last_lba }}" =~ ^[0-9]+$ ]]
+          [[ "$UNIXNU_UNIQUE_CHIP_ID" =~ ^[0-9a-fA-F]{8}$ ]] || {
+            echo "Secret UNIXNU_UNIQUE_CHIP_ID must be exactly 8 hexadecimal digits" >&2
+            exit 1
+          }
+          [[ -n "$UNIXNU_LAB_PASSWORD" ]] || {
+            echo "Secret UNIXNU_LAB_PASSWORD is empty" >&2
+            exit 1
+          }
+          echo "Secrets validated without printing their values."
+          df -h /
+
+      - name: Free runner disk space
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf \
+            /Applications/Xcode*.app/Contents/Developer/Platforms/iPhoneSimulator.platform \
+            /Applications/Xcode*.app/Contents/Developer/Platforms/WatchOS.platform \
+            /Applications/Xcode*.app/Contents/Developer/Platforms/tvOS.platform \
+            /Applications/Xcode*.app/Contents/Developer/Platforms/XROS.platform \
+            "$HOME/Library/Developer/CoreSimulator" \
+            "$HOME/Library/Developer/Xcode/DerivedData" \
+            "$HOME/Library/Caches/Homebrew" 2>/dev/null || true
+          df -h /
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Restore pinned Huanmeng workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/fetch_workspace.py "$GITHUB_WORKSPACE/huanmeng" --jobs 8
+
+      - name: Check out compatible UEFI packaging checkout
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: f8cd5789f33614fabee0901fbb512b050efbaa58
+          path: huanmeng/uefi-sheng
+          submodules: false
+
+      - name: Select Xcode
+        shell: bash
+        run: |
+          set -euo pipefail
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install \
+            dtc llvm@22 lld@22 cmake mtools dosfstools ninja \
+            glslang shaderc spirv-tools bison pkgconf rustup unifdef \
+            openssl@3 zstd blacktop/tap/ipsw
+          TOOLCHAIN="$GITHUB_WORKSPACE/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            ln -sf "/opt/homebrew/opt/llvm@22/bin/$name" "$TOOLCHAIN/$name"
+          done
+          ln -sf /opt/homebrew/opt/lld@22/bin/lld-link "$TOOLCHAIN/lld-link"
+          {
+            echo "CLANG_BIN=$TOOLCHAIN/"
+            echo "NATIVE_METAL_DIR=$GITHUB_WORKSPACE/huanmeng/NativeMetal"
+            echo "UNIXNU_NATIVEMETAL_DIR=$GITHUB_WORKSPACE/huanmeng/NativeMetal"
+          } >> "$GITHUB_ENV"
+          {
+            echo "$HOME/.cargo/bin"
+            echo "/opt/homebrew/opt/bison/bin"
+            echo "/opt/homebrew/opt/dosfstools/sbin"
+          } >> "$GITHUB_PATH"
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          rustup default 1.98.0
+          df -h /
+
+      - name: Patch board and root-layout for the agreed triple-boot layout
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/apply_triboot_patch.py \
+            --workspace "$GITHUB_WORKSPACE/huanmeng" \
+            --macos-first-lba "${{ inputs.macos_first_lba }}" \
+            --macos-last-lba "${{ inputs.macos_last_lba }}" \
+            --data-gib "${{ inputs.data_gib }}"
+
+      - name: Build macOS 27.3 Huanmeng payload and 16GB boot image
+        shell: bash
+        run: |
+          set -euo pipefail
+          WS="$GITHUB_WORKSPACE/huanmeng"
+          cd "$WS/UniXNU-sheng"
+          MODULE_ARGS=(
+            --local-module "ArmDTPlatform=$WS/deps/ArmDTPlatform"
+            --local-module "QcomDwc3=$WS/deps/QcomDwc3"
+            --local-module "GopFramebuffer=$WS/deps/GopFramebuffer"
+            --local-module "Ath12kWifi=$WS/deps/Ath12kWifi"
+            --local-module "QcomIris=$WS/deps/QcomIris"
+            --local-module "kit:Sm8550Platform=$WS/UniXNU-sm8550-common/kits/Sm8550Platform"
+          )
+          scripts/package.sh \
+            --os macos-27 \
+            --page-size 16k \
+            --ram 16gb \
+            --gpu-backend native \
+            --unixnu "$WS/UniXNU" \
+            --uefi "$WS/uefi-sheng" \
+            --init-data \
+            -- "${MODULE_ARGS[@]}" \
+            --kernel-arg gpu-acd=1 \
+            --kernel-arg gpu-ifpc=1
+
+          WORK="$WS/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos"
+          test -s "$WORK/boot/boot-16gb.img"
+          test -s "$WORK/payload/payload.img"
+          test -s "$WORK/kernel/kernel.macho"
+          test -s "$WORK/runtime/data.dbr"
+          test -s "$WORK/package.manifest.json"
+
+      - name: Build shared 1 GiB ESP and verified macOS root image
+        shell: bash
+        run: |
+          set -euo pipefail
+          WS="$GITHUB_WORKSPACE/huanmeng"
+          OUT="$GITHUB_WORKSPACE/out"
+          WORK="$WS/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos"
+          mkdir -p "$OUT"
+          python3 scripts/build_root_and_esp.py \
+            --mode esp \
+            --unixnu "$WS/UniXNU" \
+            --device "$WS/UniXNU-sheng" \
+            --work-dir "$WORK" \
+            --macos-part-bytes "${{ inputs.macos_part_bytes }}" \
+            --data-gib "${{ inputs.data_gib }}" \
+            --out-esp "$OUT/winesp-base.img"
+          python3 scripts/build_root_and_esp.py \
+            --mode root \
+            --unixnu "$WS/UniXNU" \
+            --device "$WS/UniXNU-sheng" \
+            --work-dir "$WORK" \
+            --macos-part-bytes "${{ inputs.macos_part_bytes }}" \
+            --data-gib "${{ inputs.data_gib }}" \
+            --out-esp "$OUT/winesp-base.img"
+          test -s "$WORK/userdata/userdata-root.img"
+          sudo rm -rf "$WORK/tree" "$WS/UniXNU/out/ipsw"
+          df -h /
+
+      - name: Stage, compress, split and checksum release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          WS="$GITHUB_WORKSPACE/huanmeng"
+          OUT="$GITHUB_WORKSPACE/out"
+          WORK="$WS/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos"
+          RELEASE="$GITHUB_WORKSPACE/release"
+          rm -rf "$RELEASE"
+          mkdir -p "$RELEASE"
+
+          cp "$WORK/boot/boot-16gb.img" "$RELEASE/boot-16gb.img"
+          cp "$WORK/payload/payload.img" "$RELEASE/payload.img"
+          cp "$WORK/kernel/kernel.macho" "$RELEASE/kernel.macho"
+          cp "$WORK/runtime/data.dbr" "$RELEASE/data.dbr"
+          cp "$WORK/package.manifest.json" "$RELEASE/package.manifest.json"
+
+          zstd -T0 -3 --sparse "$OUT/winesp-base.img" -o "$OUT/winesp-base.img.zst"
+          cp "$OUT/winesp-base.img.zst" "$RELEASE/winesp-base.img.zst"
+          rm -f "$OUT/winesp-base.img" "$OUT/winesp-base.img.zst"
+
+          zstd -T0 -3 --sparse "$WORK/userdata/userdata-root.img" -o "$OUT/huanmeng-macos-root.img.zst"
+          split -b 1024m "$OUT/huanmeng-macos-root.img.zst" "$RELEASE/huanmeng-macos-root.img.zst.part-"
+          rm -f "$OUT/huanmeng-macos-root.img.zst" "$WORK/userdata/userdata-root.img"
+
+          cat > "$RELEASE/BUILD-INFO.txt" <<EOF
+          Build repository: ${{ github.repository }}
+          Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          Source snapshot: Zus12873 Huanmeng 2026-12-23
+          macOS target: 27.3 (26C5035r), 16K/4K hybrid, NativeMetal, Huanmeng branch
+          Device: Xiaomi Pad 6S Pro 12.4 (sheng), 16 GB RAM, 1 TB UFS
+          GPT tail: userdata HyperOS | winesp | win11 285 GiB | macos 285 GiB
+          macOS root LBA: ${{ inputs.macos_first_lba }}..${{ inputs.macos_last_lba }}
+          macOS partition bytes: ${{ inputs.macos_part_bytes }}
+          macOS persistent Data: ${{ inputs.data_gib }} GiB
+          Xcode: $(xcodebuild -version | tr '\n' ' ')
+          EOF
+
+          chmod 644 "$RELEASE"/*
+          (
+            cd "$RELEASE"
+            shasum -a 256 ./* > SHA256SUMS
+          )
+          ls -lh "$RELEASE"
+          cat "$RELEASE/SHA256SUMS"
+
+      - name: Publish private draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="huanmeng-16gb-triboot-${GITHUB_RUN_ID}"
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --draft \
+            --title "Huanmeng macOS 27.3 16GB triple-boot build ${GITHUB_RUN_ID}" \
+            --notes "Draft build for private installation on the owner's Xiaomi Pad 6S Pro (sheng). Download and verify SHA256SUMS. This release contains Apple macOS system images and must remain private/immutable." \
+            "$GITHUB_WORKSPACE/release"/*
+          URL="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url --jq .url)"
+          echo "### Draft release: $URL" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: huanmeng-build-logs-${{ github.run_id }}
+          retention-days: 3
+          if-no-files-found: ignore
+          path: |
+            huanmeng/UniXNU/out/sheng/*/*/logs/*.log
+            huanmeng/UniXNU/out/sheng/*/*/tree/build/*.log
+            huanmeng/UniXNU/out/sheng/*/*/tree/build/*/*.log
