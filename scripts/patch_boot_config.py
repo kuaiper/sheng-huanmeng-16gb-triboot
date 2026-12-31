@@ -443,8 +443,11 @@ def main() -> int:
         # Full independent readback and structural verification.
         written = output_path.read_bytes()
         prefix2, packed2, fdt2, signature2, _ = parse_source(written, payload, ramdisk)
-        if prefix2 != prefix or fdt2 != fdt or signature2 != signature:
-            raise SystemExit("boot image prefix, FDT, or signature changed")
+        # Only the ARM64 Image image_size field at +0x10 may differ in the prefix.
+        if prefix2[:0x10] != prefix[:0x10] or prefix2[0x18:] != prefix[0x18:]:
+            raise SystemExit("BootShim/UEFI prefix changed outside ARM64 image_size")
+        if fdt2 != fdt or signature2 != signature:
+            raise SystemExit("boot image FDT or signature changed")
         decoded = work / "final-fat.img"
         unpacked = work / "final-payload.unxfat1"
         unpacked.write_bytes(packed2)
