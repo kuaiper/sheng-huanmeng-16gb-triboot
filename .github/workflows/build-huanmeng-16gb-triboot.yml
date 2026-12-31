@@ -190,10 +190,12 @@ jobs:
           for name in OS SystemOS App; do
             test -s "$TREE/build/verified-root-$name/manifest.bin"
             test -s "$TREE/build/verified-root-$name/hashes.bin"
-            test -s "$TREE/build/verified-root-$name/manifest.header.bin"
             test -s "$TREE/build/verified-root-$name/trusted-key.bin"
             test -s "$TREE/build/verified-root-$name/verification.json"
+            test -s "$WORK/policies/$name/manifest.header.bin"
           done
+          cmp -s "$WORK/policies/OS/trusted-key.bin" "$WORK/policies/SystemOS/trusted-key.bin"
+          cmp -s "$WORK/policies/OS/trusted-key.bin" "$WORK/policies/App/trusted-key.bin"
           test -s "$TREE/build/verified-root-host/verified-root.dylib"
           echo "Signed root policies verified for OS, SystemOS and App."
 
