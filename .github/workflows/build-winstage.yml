@@ -122,6 +122,13 @@ jobs:
           export MTOOLS_SKIP_CHECK=1
           mcopy -i wpe-build/winesp-base.img -s -m ::/EFI SharkyWoA-sheng/esp-overlay/
           mcopy -i wpe-build/winesp-base.img -m ::/sharky-boot.cfg SharkyWoA-sheng/esp-overlay/
+          cat > SharkyWoA-sheng/esp-overlay/sharky-boot.cfg <<'EOF'
+          default=HyperOS
+          timeout=5
+          lang=zh
+          remember_last=0
+          once=fastboot
+          EOF
           test -s SharkyWoA-sheng/esp-overlay/EFI/UniXNU/unixnu.toml
           test -s SharkyWoA-sheng/esp-overlay/EFI/UniXNU/Payloads/kernel.macho
           test -s SharkyWoA-sheng/esp-overlay/sharky-boot.cfg
