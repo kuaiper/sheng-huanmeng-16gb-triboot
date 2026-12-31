@@ -1,0 +1,25 @@
+name: Fetch SharkyWoA release
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/fetch-sharky-release.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download and verify
+        run: |
+          set -euo pipefail
+          curl -fL --retry 8 --retry-all-errors --retry-delay 3 -o SharkyWoA-sheng-installer-v2.1.4.2.zip \
+            https://github.com/SharkyWoA/SharkyWoA-sheng/releases/download/v2.1.4.2/SharkyWoA-sheng-installer-v2.1.4.2.zip
+          echo "38ac10d8ecc8b87f78e8298367fce573cf32be9ab40f5f46943315795d88a95c  SharkyWoA-sheng-installer-v2.1.4.2.zip" | sha256sum -c -
+          ls -lh SharkyWoA-sheng-installer-v2.1.4.2.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SharkyWoA-sheng-installer-v2.1.4.2
+          path: SharkyWoA-sheng-installer-v2.1.4.2.zip
+          compression-level: 0
+          retention-days: 3
