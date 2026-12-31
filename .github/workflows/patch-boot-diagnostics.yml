@@ -1,0 +1,95 @@
+name: Patch macOS diagnostic boot images
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  patch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      SOURCE_TAG: huanmeng-16gb-triboot-52942794077
+    steps:
+      - name: Check out patch driver
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential ca-certificates git python3 unzip
+
+      - name: Build EDK2 TianoCompress
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --filter=blob:none --no-checkout --depth 1 https://github.com/tianocore/edk2.git
+          git -C edk2 sparse-checkout set BaseTools/Source/C MdePkg/Include
+          git -C edk2 checkout
+          make -C edk2/BaseTools/Source/C TianoCompress
+          test -x edk2/BaseTools/Source/C/bin/TianoCompress
+          edk2/BaseTools/Source/C/bin/TianoCompress --help >/dev/null 2>&1 || true
+
+      - name: Download verified source assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p in out
+          gh release download "$SOURCE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --dir in \
+            --pattern boot-16gb.img \
+            --pattern payload.img
+          curl -fsSL --retry 5 \
+            https://raw.githubusercontent.com/zus12873/UniXNU/cc2d2cff742a9bd0a578c183eef6de05d22b61bb/scripts/unixnu/ramdisk.py \
+            -o ramdisk.py
+          sha256sum in/boot-16gb.img in/payload.img
+
+      - name: Build diagnostic and display-fix boot images
+        shell: bash
+        run: |
+          set -euo pipefail
+          COMP=edk2/BaseTools/Source/C/bin/TianoCompress
+          for spec in \
+            "diag boot-diag-15s.img" \
+            "diag-aks0 boot-diag-15s-aks0.img" \
+            "dpu1 boot-dpu1-9s.img" \
+            "dpu1-aks0 boot-dpu1-9s-aks0.img"
+          do
+            set -- $spec
+            python3 scripts/patch_boot_config.py \
+              --boot in/boot-16gb.img \
+              --payload in/payload.img \
+              --ramdisk-py ramdisk.py \
+              --compressor "$COMP" \
+              --out-dir out \
+              --mode "$1" \
+              --name "$2"
+          done
+          (
+            cd out
+            sha256sum boot-*.img > SHA256SUMS
+            cat SHA256SUMS
+          )
+
+      - name: Publish immutable draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="diagnostic-boot-${GITHUB_RUN_ID}"
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --draft \
+            --title "MacOS diagnostic boot images ${GITHUB_RUN_ID}" \
+            --notes "Patched UniXNU menu/diagnostic boot images. Temporary fastboot boot only; no partition writes." \
+            out/boot-*.img out/SHA256SUMS
+          echo "### Draft release: $TAG" >> "$GITHUB_STEP_SUMMARY"
