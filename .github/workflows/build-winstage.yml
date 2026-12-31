@@ -387,8 +387,8 @@ jobs:
           cmd = Path("wpe-build/audit/WinShengPeInstall.cmd").read_text(encoding="utf-8", errors="replace")
           checks = {
               "target layout": "Target ESP=Part 30  Stage=Part 32  Windows=Part 31",
-              "overlay robocopy": r'robocopy "%SRC%\\WinSheng\\esp-overlay\\EFI\\UniXNU" "!ESP!\\EFI\\UniXNU"',
-              "sharky config copy": r'copy /Y "%SRC%\\WinSheng\\esp-overlay\\sharky-boot.cfg" "!ESP!\\sharky-boot.cfg"',
+              "overlay robocopy": r'robocopy "%SRC%\WinSheng\esp-overlay\EFI\UniXNU" "!ESP!\EFI\UniXNU"',
+              "sharky config copy": r'copy /Y "%SRC%\WinSheng\esp-overlay\sharky-boot.cfg" "!ESP!\sharky-boot.cfg"',
               "in-place dualboot flash": "WinShengUefiFlash.exe",
               "dualboot shim": "BootShim.Dualboot.bin",
               "16GB UEFI FD": "UEFI-update.fd",
@@ -509,9 +509,12 @@ jobs:
           rm -rf macos-root
           ls -lh converted/huanmeng-macos-root.raw
           du -h converted/huanmeng-macos-root.raw
+          RAW_BYTES="$(stat -c %s converted/huanmeng-macos-root.raw)"
+          export RAW_BYTES
           img2simg converted/huanmeng-macos-root.raw converted/huanmeng-macos-root.sparse.img
           rm -f converted/huanmeng-macos-root.raw
           python3 - <<'PY'
+          import os
           import struct
           from pathlib import Path
 
@@ -538,6 +541,8 @@ jobs:
               if total_out != total_blks:
                   raise SystemExit(f"Sparse chunk block sum {total_out} != header {total_blks}")
               expanded = total_blks * blk_sz
+              if expanded != int(os.environ["RAW_BYTES"]):
+                  raise SystemExit(f"Expanded root image size {expanded} != raw size {os.environ['RAW_BYTES']}")
               if expanded > 306017447936:
                   raise SystemExit(f"Root image expands beyond macos partition: {expanded}")
               print(
