@@ -75,7 +75,7 @@ def build_esp(payload: Path, out_esp: Path) -> None:
                 raise RuntimeError(f"payload.img is missing {file.relative_to(root)}")
 
         (root / "sharky-boot.cfg").write_text(
-            "default=HyperOS\ntimeout=5\nlang=zh\nremember_last=0\n",
+            "default=HyperOS\ntimeout=5\nlang=zh\nremember_last=0\nonce=fastboot\n",
             encoding="utf-8",
         )
 
