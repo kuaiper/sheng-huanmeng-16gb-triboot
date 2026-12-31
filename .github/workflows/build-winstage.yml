@@ -413,6 +413,11 @@ jobs:
           rm -f wpe-build/winstage.img.zst
           cp SharkyWoA-sheng/dist/tools/WinShengGptFix.exe wpe-release/
           cp wpe-build/audit/WinShengPeInstall.cmd wpe-release/
+          if [ -n "${WIN_PASS:-}" ]; then
+            WIN_PASS_STATE="set (not recorded)"
+          else
+            WIN_PASS_STATE="empty (auto-logon)"
+          fi
           cat > wpe-release/BUILD-INFO.txt <<EOF
           Build repository: ${{ github.repository }}
           Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -424,7 +429,7 @@ jobs:
           GPT target: part30 winesp 1 GiB, part31 win11 285 GiB, part32 temporary winstage 285 GiB
           Patched check: WinShengGptFix dual-stage upper bound 512 GiB (triple-boot temporary partition)
           Windows username: sheng
-          Windows password: ${WIN_PASS:+set}${WIN_PASS:-empty (auto-logon)}
+          Windows password: ${WIN_PASS_STATE}
           FAT: 4096-byte sectors, FAT32, label WINSTAGE
           EOF
           chmod 644 wpe-release/*
@@ -440,14 +445,13 @@ jobs:
         run: |
           set -euo pipefail
           TAG="winstage-triple-${GITHUB_RUN_ID}"
-          gh release create "$TAG" \
+          URL="$(gh release create "$TAG" \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
             --draft \
             --title "Triple-boot Win11 WinPE stage ${GITHUB_RUN_ID}" \
             --notes "Private draft WinPE staging image for the owner's Xiaomi Pad 6S Pro triple-boot layout. Verify SHA256SUMS before flashing." \
-            wpe-release/*
-          URL="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url --jq .url)"
+            wpe-release/*)"
           echo "### Draft release: $URL" >> "$GITHUB_STEP_SUMMARY"
 
   convert-macos-root:
@@ -575,12 +579,11 @@ jobs:
         run: |
           set -euo pipefail
           TAG="huanmeng-macos-root-sparse-${GITHUB_RUN_ID}"
-          gh release create "$TAG" \
+          URL="$(gh release create "$TAG" \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
             --draft \
             --title "Huanmeng macOS sparse root ${GITHUB_RUN_ID}" \
             --notes "Private draft Android-sparse macOS root image for fastboot flashing. Verify SHA256SUMS." \
-            root-release/*
-          URL="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url --jq .url)"
+            root-release/*)"
           echo "### Draft sparse root release: $URL" >> "$GITHUB_STEP_SUMMARY"
