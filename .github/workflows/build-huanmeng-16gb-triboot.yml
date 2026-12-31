@@ -169,6 +169,34 @@ jobs:
           test -d "$WS/deps/Ath12kWifi/deps/linux"
           test -d "$WS/deps/Ath12kWifi/deps/freebsd"
 
+      - name: Prepare signed macOS root policies and first-install Data seed
+        shell: bash
+        run: |
+          set -euo pipefail
+          WS="$GITHUB_WORKSPACE/huanmeng"
+          export QCOM_DWC3_DIR="$WS/deps/QcomDwc3"
+          export ATH12K_WIFI_DIR="$WS/deps/Ath12kWifi"
+          export UNIXNU_ROOT="$WS/UniXNU"
+          export UNIXNU_PAGE_SIZE=16384
+          export UNIXNU_GPU_BACKEND=native
+          export SHENG_RAM_GB=16
+          export UNIXNU_DATA_GIB="${{ inputs.data_gib }}"
+          mkdir -p "$WS/UniXNU/build"
+          cd "$WS/UniXNU-sheng"
+          python3 scripts/prepare-macos-install.py
+          WORK="$WS/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos"
+          TREE="$WORK/tree"
+          test -s "$WORK/runtime/data.dbr"
+          for name in OS SystemOS App; do
+            test -s "$TREE/build/verified-root-$name/manifest.bin"
+            test -s "$TREE/build/verified-root-$name/hashes.bin"
+            test -s "$TREE/build/verified-root-$name/manifest.header.bin"
+            test -s "$TREE/build/verified-root-$name/trusted-key.bin"
+            test -s "$TREE/build/verified-root-$name/verification.json"
+          done
+          test -s "$TREE/build/verified-root-host/verified-root.dylib"
+          echo "Signed root policies verified for OS, SystemOS and App."
+
       - name: Build macOS 27.3 Huanmeng payload and 16GB boot image
         shell: bash
         run: |
@@ -192,7 +220,6 @@ jobs:
             --gpu-backend native \
             --unixnu "$WS/UniXNU" \
             --uefi "$WS/uefi-sheng" \
-            --init-data \
             -- "${MODULE_ARGS[@]}" \
             --kernel-arg gpu-acd=1 \
             --kernel-arg gpu-ifpc=1
