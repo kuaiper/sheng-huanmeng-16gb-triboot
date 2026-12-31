@@ -122,17 +122,26 @@ jobs:
             glslang shaderc spirv-tools bison pkgconf rustup unifdef \
             openssl@3 zstd blacktop/tap/ipsw
           TOOLCHAIN="$GITHUB_WORKSPACE/uefi-toolchain"
+          LLVM_TOOLS="$GITHUB_WORKSPACE/llvm-path-tools"
           mkdir -p "$TOOLCHAIN"
-          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy llvm-objdump; do
             ln -sf "/opt/homebrew/opt/llvm@22/bin/$name" "$TOOLCHAIN/$name"
           done
           ln -sf /opt/homebrew/opt/lld@22/bin/lld-link "$TOOLCHAIN/lld-link"
+          mkdir -p "$LLVM_TOOLS"
+          for name in llvm-objcopy llvm-nm llvm-ar llvm-ranlib llvm-strip \
+                      llvm-objdump llvm-readobj llvm-size llvm-symbolizer llvm-dlltool; do
+            ln -sf "/opt/homebrew/opt/llvm@22/bin/$name" "$LLVM_TOOLS/$name"
+          done
+          ln -sf /opt/homebrew/opt/lld@22/bin/ld64.lld "$LLVM_TOOLS/ld64.lld"
+          ln -sf /opt/homebrew/opt/lld@22/bin/ld.lld "$LLVM_TOOLS/ld.lld"
           {
             echo "CLANG_BIN=$TOOLCHAIN/"
             echo "NATIVE_METAL_DIR=$GITHUB_WORKSPACE/huanmeng/NativeMetal"
             echo "UNIXNU_NATIVEMETAL_DIR=$GITHUB_WORKSPACE/huanmeng/NativeMetal"
           } >> "$GITHUB_ENV"
           {
+            echo "$LLVM_TOOLS"
             echo "$HOME/.cargo/bin"
             echo "/opt/homebrew/opt/bison/bin"
             echo "/opt/homebrew/opt/dosfstools/sbin"
